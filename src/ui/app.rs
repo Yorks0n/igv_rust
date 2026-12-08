@@ -223,6 +223,7 @@ impl IgvApp {
             hover_status: String::new(),
         };
 
+        setup_fonts(&cc.egui_ctx);
         apply_egui_theme(&cc.egui_ctx, app.theme);
         app.refresh_data();
         app
@@ -904,7 +905,7 @@ impl eframe::App for IgvApp {
             ui.horizontal(|ui| {
                 // Sidebar toggle
                 let sb_btn = ui
-                    .selectable_label(self.show_left_panel, "☰")
+                    .selectable_label(self.show_left_panel, "Tracks")
                     .on_hover_text("Toggle Tracks & Bookmarks sidebar");
                 if sb_btn.clicked() {
                     self.show_left_panel = !self.show_left_panel;
@@ -912,7 +913,7 @@ impl eframe::App for IgvApp {
 
                 // History Back / Forward
                 if ui
-                    .add_enabled(self.viewport.can_go_back(), egui::Button::new("◀"))
+                    .add_enabled(self.viewport.can_go_back(), egui::Button::new("<"))
                     .on_hover_text("Back in navigation history")
                     .clicked()
                 {
@@ -921,7 +922,7 @@ impl eframe::App for IgvApp {
                     }
                 }
                 if ui
-                    .add_enabled(self.viewport.can_go_forward(), egui::Button::new("▶"))
+                    .add_enabled(self.viewport.can_go_forward(), egui::Button::new(">"))
                     .on_hover_text("Forward in navigation history")
                     .clicked()
                 {
@@ -1006,7 +1007,7 @@ impl eframe::App for IgvApp {
                 ui.separator();
 
                 // Zoom controls
-                if ui.button("−").on_hover_text("Zoom Out 2x (-)").clicked() {
+                if ui.button("-").on_hover_text("Zoom Out 2x (-)").clicked() {
                     self.viewport.zoom(2.0, 0.5);
                     self.viewport.push_history_if_changed();
                     self.needs_refresh = true;
@@ -1048,7 +1049,7 @@ impl eframe::App for IgvApp {
                         self.show_inspector = !self.show_inspector;
                     }
 
-                    let theme_icon = if self.theme == ThemeMode::Dark { "☀" } else { "🌙" };
+                    let theme_icon = if self.theme == ThemeMode::Dark { "Light" } else { "Dark" };
                     if ui
                         .button(theme_icon)
                         .on_hover_text("Switch Light / Dark theme")
@@ -1063,7 +1064,7 @@ impl eframe::App for IgvApp {
                     }
 
                     if ui
-                        .button("📷 PNG")
+                        .button("PNG")
                         .on_hover_text("Export HiDPI PNG snapshot")
                         .clicked()
                     {
@@ -1083,7 +1084,7 @@ impl eframe::App for IgvApp {
                     }
 
                     if ui
-                        .button("★ ROI")
+                        .button("+ ROI")
                         .on_hover_text("Bookmark current region (Cmd/Ctrl+B)")
                         .clicked()
                     {
@@ -1222,7 +1223,7 @@ impl eframe::App for IgvApp {
                             let btn_row_w = 500.0;
                             let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
                             ui.add_space(pad);
-                            if ui.button("📂 Open Reference FASTA...").clicked() {
+                            if ui.button("Open Reference FASTA...").clicked() {
                                 if let Some(p) = rfd::FileDialog::new()
                                     .add_filter("FASTA", &["fa", "fasta", "fna", "gz", "bgz"])
                                     .pick_file()
@@ -1230,7 +1231,7 @@ impl eframe::App for IgvApp {
                                     self.open_genome_path(&p);
                                 }
                             }
-                            if ui.button("🧬 Open Track(s)...").clicked() {
+                            if ui.button("Open Track(s)...").clicked() {
                                 if let Some(paths) = rfd::FileDialog::new()
                                     .add_filter(
                                         "Genomics Tracks",
@@ -1247,7 +1248,7 @@ impl eframe::App for IgvApp {
                                     }
                                 }
                             }
-                            if ui.button("📄 Open Session...").clicked() {
+                            if ui.button("Open Session...").clicked() {
                                 if let Some(p) = rfd::FileDialog::new()
                                     .add_filter("IGV-Rust Session", &["json"])
                                     .pick_file()
@@ -1338,7 +1339,7 @@ impl eframe::App for IgvApp {
                             .weak(),
                         );
                         ui.add_space(12.0);
-                        if ui.button("🧬 Open Track(s)...").clicked() {
+                        if ui.button("Open Track(s)...").clicked() {
                             if let Some(paths) = rfd::FileDialog::new().pick_files() {
                                 for p in paths {
                                     self.open_track_path(&p);
@@ -1495,13 +1496,13 @@ impl IgvApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("H:").small().weak());
                         ui.add(egui::Slider::new(&mut t.height, 45.0..=500.0).show_value(false));
-                        if i > 0 && ui.small_button("↑").clicked() {
+                        if i > 0 && ui.small_button("Up").clicked() {
                             swap_pair = Some((i, i - 1));
                         }
-                        if i + 1 < count && ui.small_button("↓").clicked() {
+                        if i + 1 < count && ui.small_button("Dn").clicked() {
                             swap_pair = Some((i, i + 1));
                         }
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("X").clicked() {
                             remove_idx = Some(i);
                         }
                     });
@@ -1552,7 +1553,7 @@ impl IgvApp {
                             goto_loc = Some(bm.locus.clone());
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("✕").clicked() {
+                            if ui.small_button("X").clicked() {
                                 del_idx = Some(i);
                             }
                         });
@@ -1581,6 +1582,42 @@ impl IgvApp {
         if let Some(idx) = del_idx {
             self.bookmarks.remove(idx);
         }
+    }
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    // Register optional macOS/system fallback fonts so CJK filenames & Unicode symbols never render as tofu boxes
+    let candidates = [
+        ("sys_unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        ("sys_pingfang", "/System/Library/Fonts/PingFang.ttc"),
+        ("sys_heiti", "/System/Library/Fonts/STHeiti Light.ttc"),
+        ("sys_symbols", "/System/Library/Fonts/Apple Symbols.ttf"),
+    ];
+    let mut loaded_any = false;
+    for (name, path) in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push(name.to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push(name.to_owned());
+            loaded_any = true;
+            if name == "sys_pingfang" {
+                break;
+            }
+        }
+    }
+    if loaded_any {
+        ctx.set_fonts(fonts);
     }
 }
 

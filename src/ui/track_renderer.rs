@@ -1011,7 +1011,7 @@ fn render_variant_canvas(
         if let Some(hp) = hover_pos {
             if col_hit.contains(hp) {
                 out.hover_status = Some(format!(
-                    "Variant {} ({}:{}) {}→{} | AF {:.1}% | {}",
+                    "Variant {} ({}:{}) {}>{} | AF {:.1}% | {}",
                     v.id,
                     v.chrom,
                     format_bp_number(v.pos),
@@ -1188,15 +1188,15 @@ fn render_annotation_canvas(
             if !f.name.is_empty() && (x1 - x0) >= 14.0 {
                 let lx = ((x0.max(x_left) + x1.min(rect.right())) * 0.5)
                     .clamp(x_left + 24.0, rect.right() - 24.0);
-                let arrow = match f.strand {
-                    Strand::Plus => " →",
-                    Strand::Minus => " ←",
+                let strand_tag = match f.strand {
+                    Strand::Plus => " (+)",
+                    Strand::Minus => " (-)",
                     Strand::Unknown => "",
                 };
                 painter.text(
                     Pos2::new(lx, cur_y + 19.0),
                     Align2::CENTER_CENTER,
-                    format!("{}{}", f.name, arrow),
+                    format!("{}{}", f.name, strand_tag),
                     FontId::proportional(9.5),
                     pal.text_primary,
                 );

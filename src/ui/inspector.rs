@@ -127,7 +127,7 @@ pub fn draw_inspector_panel(
     ui.horizontal(|ui| {
         ui.heading("Inspector");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("✕").on_hover_text("Close inspector").clicked() {
+            if ui.small_button("X").on_hover_text("Close inspector").clicked() {
                 action = InspectorAction::Close;
             }
         });
@@ -299,7 +299,7 @@ pub fn draw_inspector_panel(
             ui.label(RichText::new(track_name).small().weak());
             ui.label(
                 RichText::new(format!(
-                    "{}:{}  {} → {}",
+                    "{}:{}  {} -> {}",
                     variant.chrom,
                     format_bp_number(variant.pos),
                     variant.ref_allele,
@@ -464,7 +464,7 @@ pub fn draw_inspector_panel(
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut state.seq_opts.strand_aware, "5'→3' Strand-aware")
+                ui.checkbox(&mut state.seq_opts.strand_aware, "5'->3' Strand-aware")
                     .on_hover_text("Automatically reverse-complement minus-strand (-) features");
                 if matches!(
                     state.seq_opts.mode,
@@ -515,7 +515,7 @@ pub fn draw_inspector_panel(
                     // Action buttons: Copy Plain, Copy FASTA, Save .fa
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .small_button("📋 Copy Seq")
+                            .small_button("Copy Seq")
                             .on_hover_text("Copy plain sequence (no FASTA header)")
                             .clicked()
                         {
@@ -531,7 +531,7 @@ pub fn draw_inspector_panel(
                             };
                         }
                         if ui
-                            .small_button("📋 Copy FASTA")
+                            .small_button("Copy FASTA")
                             .on_hover_text("Copy 60-bp wrapped FASTA with genomic header")
                             .clicked()
                         {
@@ -547,7 +547,7 @@ pub fn draw_inspector_panel(
                             };
                         }
                         if ui
-                            .small_button("💾 Save .fa")
+                            .small_button("Save .fa")
                             .on_hover_text("Save extracted sequence as FASTA file")
                             .clicked()
                         {

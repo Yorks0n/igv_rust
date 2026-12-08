@@ -168,7 +168,7 @@ pub fn extract_feature_sequence(
                 }],
                 plain_sequence: text,
                 fasta,
-                note: Some(format!("{} CDS segments stitched (5'→3')", cds_intervals.len())),
+                note: Some(format!("{} CDS segments stitched (5'->3')", cds_intervals.len())),
                 subfeature_list,
             })
         }
@@ -288,7 +288,7 @@ pub fn extract_feature_sequence(
                 segments,
                 fasta,
                 plain_sequence: plain,
-                note: Some(format!("{} spliced exons (UTR + CDS, 5'→3')", exon_intervals.len())),
+                note: Some(format!("{} spliced exons (UTR + CDS, 5'->3')", exon_intervals.len())),
                 subfeature_list,
             })
         }
@@ -346,7 +346,7 @@ pub fn extract_feature_sequence(
                 segments,
                 plain_sequence: plain_parts.join("\n"),
                 fasta,
-                note: Some(format!("{} individual exons in 5'→3' order", ordered.len())),
+                note: Some(format!("{} individual exons in 5'->3' order", ordered.len())),
                 subfeature_list,
             })
         }

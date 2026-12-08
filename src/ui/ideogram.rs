@@ -141,7 +141,7 @@ pub fn draw_ideogram(
                 let frac = ((pos.x - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0) as f64;
                 let bp = (frac * chr_len).round().max(1.0) as u64;
                 hover_tip = Some(format!(
-                    "{}:{} (click/drag to navigate)\nNo CytoBand file loaded — use File → Load CytoBand... for cytogenetic G-bands",
+                    "{}:{} (click/drag to navigate)\nNo CytoBand file loaded -- use File -> Load CytoBand... for cytogenetic G-bands",
                     viewport.locus.chrom,
                     format_bp_number(bp)
                 ));
