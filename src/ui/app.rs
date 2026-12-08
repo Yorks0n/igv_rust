@@ -1,0 +1,1615 @@
+use egui::{Align, Key, Layout, RichText, ScrollArea, SidePanel, TopBottomPanel};
+use std::path::{Path, PathBuf};
+
+use crate::core::color::{IgvPalette, ThemeMode};
+use crate::core::cytoband::CytoBandSet;
+use crate::core::demo::build_demo_dataset;
+use crate::core::genome::{ReferenceGenome, reverse_complement};
+use crate::core::locus::{ChromosomeInfo, GenomicLocus, Viewport, format_bp_number, format_span};
+use crate::export::{export_png_from_svg, export_svg_file, render_viewport_svg};
+use crate::formats::alignment::DisplayMode;
+use crate::formats::{Track, TrackSource};
+use crate::remote::{RemoteCommand, RemoteControlHandle, parse_batch_file, start_remote_server};
+use crate::session::{
+    IgvSession, RegionBookmark, TrackSessionEntry, export_bookmarks_bed, import_bookmarks_bed,
+};
+use crate::ui::ideogram::{draw_ideogram, draw_reference_sequence, draw_ruler};
+use crate::ui::inspector::{InspectedItem, InspectorAction, InspectorState, draw_inspector_panel};
+use crate::ui::track_renderer::draw_track;
+
+pub struct LaunchConfig {
+    pub genome: Option<PathBuf>,
+    pub cytoband: Option<PathBuf>,
+    pub tracks: Vec<PathBuf>,
+    pub locus: Option<String>,
+    pub port: u16,
+    pub enable_socket: bool,
+    pub batch: Option<PathBuf>,
+    pub load_demo: bool,
+    pub theme: ThemeMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftTab {
+    Tracks,
+    Bookmarks,
+}
+
+pub struct IgvApp {
+    genome: ReferenceGenome,
+    cytobands: CytoBandSet,
+    viewport: Viewport,
+    tracks: Vec<Track>,
+    next_track_id: u64,
+    ref_seq_cache: Vec<u8>,
+    needs_refresh: bool,
+
+    // UI state
+    theme: ThemeMode,
+    locus_input: String,
+    focus_locus_input: bool,
+    show_translation: bool,
+    reverse_ref_strand: bool,
+    show_center_line: bool,
+    show_left_panel: bool,
+    left_tab: LeftTab,
+    show_inspector: bool,
+    inspected: Option<InspectedItem>,
+    inspector_state: InspectorState,
+    ruler_drag_start: Option<f32>,
+    show_shortcuts_modal: bool,
+    left_header_width: f32,
+
+    // Bookmarks / ROIs
+    bookmarks: Vec<RegionBookmark>,
+    new_bookmark_name: String,
+
+    // Remote control & snapshots
+    remote: Option<RemoteControlHandle>,
+    pending_commands: Vec<RemoteCommand>,
+    snapshot_dir: PathBuf,
+    status_message: String,
+    hover_status: String,
+}
+
+impl IgvApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
+        let mut next_track_id = 1u64;
+        let mut status_message = String::new();
+
+        let (genome, cytobands, tracks, initial_locus) = if cfg.load_demo {
+            let demo = build_demo_dataset(&mut next_track_id);
+            status_message =
+                "Loaded built-in TP53 Demo Dataset (Drop FASTA/BAM/CRAM/VCF/BED/GFF/BigWig files anytime)"
+                    .into();
+            (demo.genome, demo.cytobands, demo.tracks, demo.initial_locus)
+        } else if cfg.genome.is_some() || !cfg.tracks.is_empty() {
+            let mut genome = if let Some(ref gpath) = cfg.genome {
+                match ReferenceGenome::open(gpath) {
+                    Ok(g) => {
+                        status_message = format!("Loaded reference {}", g.name);
+                        g
+                    }
+                    Err(e) => {
+                        status_message = format!("Failed loading reference: {}", e);
+                        ReferenceGenome::from_in_memory(
+                            "No Genome Loaded",
+                            Vec::new(),
+                        )
+                    }
+                }
+            } else {
+                ReferenceGenome::from_in_memory("No Genome Loaded", Vec::new())
+            };
+
+            let cytobands = if let Some(ref cpath) = cfg.cytoband {
+                CytoBandSet::open(cpath).unwrap_or_default()
+            } else if let Some(ref gpath) = cfg.genome {
+                CytoBandSet::find_near_fasta(gpath)
+                    .and_then(|p| CytoBandSet::open(&p).ok())
+                    .unwrap_or_default()
+            } else {
+                CytoBandSet::empty()
+            };
+
+            let fasta_path = genome.fasta_path().map(|p| p.to_path_buf());
+            let mut loaded_tracks = Vec::new();
+            for tpath in &cfg.tracks {
+                let id = next_track_id;
+                next_track_id += 1;
+                match Track::open_file(id, tpath, fasta_path.clone()) {
+                    Ok(t) => {
+                        // If no FASTA was supplied, inherit chromosomes from BAM/SAM/CRAM header!
+                        if cfg.genome.is_none() {
+                            if let TrackSource::Alignment(ref src) = t.source {
+                                let hdr_chroms = src.header_chroms();
+                                if !hdr_chroms.is_empty() && genome.chromosomes.is_empty() {
+                                    genome.chromosomes = hdr_chroms
+                                        .into_iter()
+                                        .map(|(name, length)| ChromosomeInfo { name, length })
+                                        .collect();
+                                    genome.name = "Header Contigs (No FASTA)".into();
+                                }
+                            }
+                        }
+                        loaded_tracks.push(t);
+                    }
+                    Err(e) => {
+                        status_message = format!("Track error: {}", e);
+                    }
+                }
+            }
+
+            let first_chr = genome
+                .chromosomes
+                .first()
+                .cloned()
+                .unwrap_or(ChromosomeInfo {
+                    name: "chr1".into(),
+                    length: 100_000,
+                });
+            let default_locus =
+                GenomicLocus::new(first_chr.name.clone(), 1, first_chr.length.min(10_000));
+            let initial_locus = cfg
+                .locus
+                .as_deref()
+                .and_then(|s| GenomicLocus::parse(s, &first_chr.name, &genome.chromosomes))
+                .unwrap_or(default_locus);
+            (genome, cytobands, loaded_tracks, initial_locus)
+        } else {
+            // Start with a clean empty workspace; Demo Dataset is available via File menu or `--demo`
+            status_message =
+                "Ready — Open a Reference FASTA / Track file, or drag & drop files into the window"
+                    .into();
+            (
+                ReferenceGenome::from_in_memory("No Genome Loaded", Vec::new()),
+                CytoBandSet::empty(),
+                Vec::new(),
+                GenomicLocus::new("", 1, 10_000),
+            )
+        };
+
+        let chr_len = genome.chrom_length(&initial_locus.chrom).unwrap_or(10_000);
+        let viewport = Viewport::new(initial_locus.clone(), chr_len);
+        let locus_input = viewport.locus.format_pretty();
+
+        let remote = if cfg.enable_socket {
+            Some(start_remote_server(cfg.port))
+        } else {
+            None
+        };
+
+        let mut pending_commands = Vec::new();
+        if let Some(ref bpath) = cfg.batch {
+            match parse_batch_file(bpath) {
+                Ok(cmds) => pending_commands.extend(cmds),
+                Err(e) => status_message = format!("Batch script error: {}", e),
+            }
+        }
+
+        let mut bookmarks = Vec::new();
+        if cfg.load_demo {
+            bookmarks.extend(default_demo_bookmarks());
+        }
+
+        let mut app = Self {
+            genome,
+            cytobands,
+            viewport,
+            tracks,
+            next_track_id,
+            ref_seq_cache: Vec::new(),
+            needs_refresh: true,
+            theme: cfg.theme,
+            locus_input,
+            focus_locus_input: false,
+            show_translation: true,
+            reverse_ref_strand: false,
+            show_center_line: true,
+            show_left_panel: false,
+            left_tab: LeftTab::Tracks,
+            show_inspector: true,
+            inspected: None,
+            inspector_state: InspectorState::default(),
+            ruler_drag_start: None,
+            show_shortcuts_modal: false,
+            left_header_width: 196.0,
+            bookmarks,
+            new_bookmark_name: String::new(),
+            remote,
+            pending_commands,
+            snapshot_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            status_message,
+            hover_status: String::new(),
+        };
+
+        apply_egui_theme(&cc.egui_ctx, app.theme);
+        app.refresh_data();
+        app
+    }
+
+    fn refresh_data(&mut self) {
+        let chrom = self.viewport.locus.chrom.clone();
+        if chrom.is_empty() {
+            self.ref_seq_cache.clear();
+            self.locus_input.clear();
+            self.needs_refresh = false;
+            return;
+        }
+        let start = self.viewport.locus.start;
+        let end = self.viewport.locus.end;
+
+        // Fetch reference sequence only when span <= 150 kb (for mismatch computation & base display)
+        if self.viewport.locus.len() <= 150_000 {
+            self.ref_seq_cache = self
+                .genome
+                .fetch_sequence(&chrom, start, end)
+                .unwrap_or_default();
+        } else {
+            self.ref_seq_cache.clear();
+        }
+
+        for track in &mut self.tracks {
+            track.refresh(&chrom, start, end, &self.ref_seq_cache);
+        }
+        self.locus_input = self.viewport.locus.format_pretty();
+        self.needs_refresh = false;
+    }
+
+    fn navigate_to(&mut self, locus: GenomicLocus) {
+        let chr_len = self
+            .genome
+            .chrom_length(&locus.chrom)
+            .unwrap_or(locus.end.max(10_000));
+        self.viewport.navigate(locus, chr_len);
+        self.needs_refresh = true;
+    }
+
+    fn navigate_by_query(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // 1. Try genomic coordinate syntax
+        if let Some(locus) =
+            GenomicLocus::parse(trimmed, &self.viewport.locus.chrom, &self.genome.chromosomes)
+        {
+            self.navigate_to(locus);
+            self.status_message = format!("Navigated to {}", self.viewport.locus.format_pretty());
+            return;
+        }
+        // 2. Try gene/feature name lookup across annotation tracks
+        for track in &self.tracks {
+            if let TrackSource::Annotation(ref ann) = track.source {
+                if let Some(mut loc) = ann.lookup_name(trimmed) {
+                    let span = loc.len();
+                    let pad = (span / 6).max(80);
+                    loc.start = loc.start.saturating_sub(pad).max(1);
+                    loc.end = loc.end.saturating_add(pad);
+                    self.navigate_to(loc);
+                    self.status_message = format!("Jumped to gene/feature '{}'", trimmed);
+                    return;
+                }
+            }
+        }
+        self.status_message = format!("Could not resolve locus or gene '{}'", trimmed);
+    }
+
+    fn open_genome_path(&mut self, path: &Path) {
+        match ReferenceGenome::open(path) {
+            Ok(g) => {
+                let first = g.chromosomes.first().cloned().unwrap_or(ChromosomeInfo {
+                    name: "chr1".into(),
+                    length: 100_000,
+                });
+                let loc = GenomicLocus::new(first.name.clone(), 1, first.length.min(10_000));
+                let fa_path = g.fasta_path().map(|p| p.to_path_buf());
+                self.genome = g;
+                self.cytobands = CytoBandSet::find_near_fasta(path)
+                    .and_then(|p| CytoBandSet::open(&p).ok())
+                    .unwrap_or_default();
+                self.inspector_state.invalidate();
+                // Update any CRAM tracks with new reference path
+                for t in &mut self.tracks {
+                    if let TrackSource::Alignment(ref mut src) = t.source {
+                        src.set_fasta_path(fa_path.clone());
+                    }
+                }
+                self.viewport = Viewport::new(loc, first.length);
+                self.status_message = format!(
+                    "Loaded reference '{}' ({} contigs{})",
+                    self.genome.name,
+                    self.genome.chromosomes.len(),
+                    if self.cytobands.is_empty() { "" } else { ", cytoBand auto-loaded" }
+                );
+                self.needs_refresh = true;
+            }
+            Err(e) => {
+                self.status_message = format!("Failed loading reference: {}", e);
+            }
+        }
+    }
+
+    fn open_cytoband_path(&mut self, path: &Path) {
+        match CytoBandSet::open(path) {
+            Ok(cb) => {
+                self.cytobands = cb;
+                self.status_message = format!("Loaded CytoBand ideogram from {}", path.display());
+            }
+            Err(e) => {
+                self.status_message = format!("Failed loading CytoBand: {}", e);
+            }
+        }
+    }
+
+    fn open_track_path(&mut self, path: &Path) {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        if lower.ends_with(".fa")
+            || lower.ends_with(".fasta")
+            || lower.ends_with(".fna")
+            || lower.ends_with(".fa.gz")
+            || lower.ends_with(".fasta.gz")
+        {
+            self.open_genome_path(path);
+            return;
+        }
+        if lower.contains("cytoband") && (lower.ends_with(".txt") || lower.ends_with(".txt.gz")) {
+            self.open_cytoband_path(path);
+            return;
+        }
+        let id = self.next_track_id;
+        self.next_track_id += 1;
+        let fa_path = self.genome.fasta_path().map(|p| p.to_path_buf());
+        match Track::open_file(id, path, fa_path) {
+            Ok(t) => {
+                let name = t.name.clone();
+                // Adopt BAM/CRAM header chromosomes if current genome is empty/demo and user loads real BAM
+                if let TrackSource::Alignment(ref src) = t.source {
+                    if self.genome.path.is_none() && self.tracks.is_empty() {
+                        let hc = src.header_chroms();
+                        if !hc.is_empty() {
+                            self.genome.chromosomes = hc
+                                .into_iter()
+                                .map(|(name, length)| ChromosomeInfo { name, length })
+                                .collect();
+                            self.genome.name = "Header Contigs (No FASTA)".into();
+                            if let Some(first) = self.genome.chromosomes.first() {
+                                self.viewport = Viewport::new(
+                                    GenomicLocus::new(
+                                        first.name.clone(),
+                                        1,
+                                        first.length.min(10_000),
+                                    ),
+                                    first.length,
+                                );
+                            }
+                        }
+                    }
+                }
+                self.tracks.push(t);
+                self.status_message = format!("Loaded track '{}'", name);
+                self.needs_refresh = true;
+            }
+            Err(e) => {
+                self.status_message = format!("Track load failed: {}", e);
+            }
+        }
+    }
+
+    fn load_demo(&mut self) {
+        let demo = build_demo_dataset(&mut self.next_track_id);
+        let chr_len = demo
+            .genome
+            .chrom_length(&demo.initial_locus.chrom)
+            .unwrap_or(12_000);
+        self.genome = demo.genome;
+        self.cytobands = demo.cytobands;
+        self.tracks = demo.tracks;
+        self.bookmarks = default_demo_bookmarks();
+        self.viewport = Viewport::new(demo.initial_locus, chr_len);
+        self.inspected = None;
+        self.inspector_state.invalidate();
+        self.status_message = "Loaded built-in TP53 Demo Dataset".into();
+        self.needs_refresh = true;
+    }
+
+    fn save_session(&mut self, path: &Path) {
+        let entries: Vec<TrackSessionEntry> = self
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                t.path.as_ref().map(|p| TrackSessionEntry {
+                    name: t.name.clone(),
+                    path: p.clone(),
+                    visible: t.visible,
+                    height: t.height,
+                    custom_color: t.custom_color,
+                    collapsed: t.collapsed,
+                    alignment_opts: t.alignment_opts.clone(),
+                    signal_opts: t.signal_opts.clone(),
+                })
+            })
+            .collect();
+
+        let session = IgvSession {
+            version: 1,
+            genome_path: self.genome.path.clone(),
+            locus: self.viewport.locus.clone(),
+            theme: self.theme,
+            tracks: entries,
+            bookmarks: self.bookmarks.clone(),
+        };
+        match session.save_to_file(path) {
+            Ok(()) => self.status_message = format!("Saved session to {}", path.display()),
+            Err(e) => self.status_message = format!("Save session failed: {}", e),
+        }
+    }
+
+    fn load_session(&mut self, path: &Path, ctx: &egui::Context) {
+        match IgvSession::load_from_file(path) {
+            Ok(session) => {
+                self.tracks.clear();
+                if let Some(ref gp) = session.genome_path {
+                    self.open_genome_path(gp);
+                }
+                let fa_path = self.genome.fasta_path().map(|p| p.to_path_buf());
+                for entry in session.tracks {
+                    let id = self.next_track_id;
+                    self.next_track_id += 1;
+                    if let Ok(mut t) = Track::open_file(id, &entry.path, fa_path.clone()) {
+                        t.name = entry.name;
+                        t.visible = entry.visible;
+                        t.height = entry.height;
+                        t.custom_color = entry.custom_color;
+                        t.collapsed = entry.collapsed;
+                        t.alignment_opts = entry.alignment_opts;
+                        t.signal_opts = entry.signal_opts;
+                        self.tracks.push(t);
+                    }
+                }
+                self.bookmarks = session.bookmarks;
+                self.theme = session.theme;
+                apply_egui_theme(ctx, self.theme);
+                self.navigate_to(session.locus);
+                self.status_message = format!("Loaded session from {}", path.display());
+            }
+            Err(e) => self.status_message = format!("Load session failed: {}", e),
+        }
+    }
+
+    fn export_snapshot(&mut self, path: &Path) {
+        if self.needs_refresh {
+            self.refresh_data();
+        }
+        let pal = IgvPalette::for_mode(self.theme);
+        let svg = render_viewport_svg(
+            &self.viewport,
+            &self.ref_seq_cache,
+            &self.tracks,
+            &self.bookmarks,
+            &pal,
+            1440.0,
+        );
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        let res = if lower.ends_with(".svg") {
+            export_svg_file(&svg, path)
+        } else {
+            export_png_from_svg(&svg, path, 2.0)
+        };
+        match res {
+            Ok(()) => self.status_message = format!("Exported snapshot to {}", path.display()),
+            Err(e) => self.status_message = format!("Snapshot failed: {}", e),
+        }
+    }
+
+    fn process_remote_commands(&mut self, ctx: &egui::Context) {
+        if let Some(ref remote) = self.remote {
+            while let Ok(cmd) = remote.rx.try_recv() {
+                self.pending_commands.push(cmd);
+            }
+        }
+        if self.pending_commands.is_empty() {
+            return;
+        }
+        let cmds: Vec<RemoteCommand> = self.pending_commands.drain(..).collect();
+        for cmd in cmds {
+            match cmd {
+                RemoteCommand::NewSession => {
+                    self.tracks.clear();
+                    self.inspected = None;
+                    self.status_message = "Cleared session (remote)".into();
+                    self.needs_refresh = true;
+                }
+                RemoteCommand::LoadGenome(p) => self.open_genome_path(&p),
+                RemoteCommand::LoadTrack(p) => self.open_track_path(&p),
+                RemoteCommand::Goto(q) => self.navigate_by_query(&q),
+                RemoteCommand::SnapshotDirectory(dir) => {
+                    self.snapshot_dir = dir;
+                    self.status_message =
+                        format!("Snapshot directory: {}", self.snapshot_dir.display());
+                }
+                RemoteCommand::Snapshot(filename) => {
+                    let fname = filename.unwrap_or_else(|| {
+                        format!(
+                            "{}_{}_{}.png",
+                            self.viewport.locus.chrom,
+                            self.viewport.locus.start,
+                            self.viewport.locus.end
+                        )
+                    });
+                    let out_path = if Path::new(&fname).is_absolute() {
+                        PathBuf::from(fname)
+                    } else {
+                        self.snapshot_dir.join(fname)
+                    };
+                    self.export_snapshot(&out_path);
+                }
+                RemoteCommand::SetDisplayMode(mode) => {
+                    for t in &mut self.tracks {
+                        t.alignment_opts.display_mode = mode;
+                        t.collapsed = mode == DisplayMode::Collapsed;
+                    }
+                }
+                RemoteCommand::Sort(sort_by) => {
+                    for t in &mut self.tracks {
+                        t.alignment_opts.sort_by = sort_by;
+                    }
+                }
+                RemoteCommand::AddRegion { chrom, start, end } => {
+                    self.bookmarks.push(RegionBookmark {
+                        name: format!("{}:{}-{}", chrom, start, end),
+                        locus: GenomicLocus::new(chrom, start, end),
+                        description: "Added via remote command".into(),
+                        color: [234, 179, 8],
+                    });
+                }
+                RemoteCommand::Exit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn search_gene_suggestions(&self, query: &str) -> Vec<(String, GenomicLocus)> {
+        let mut results = Vec::new();
+        if query.len() < 2 || query.contains(':') {
+            return results;
+        }
+        for track in &self.tracks {
+            if let TrackSource::Annotation(ref ann) = track.source {
+                results.extend(ann.search_names(query, 8));
+            }
+        }
+        results.truncate(8);
+        results
+    }
+}
+
+impl eframe::App for IgvApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 1. Drain remote socket / batch commands
+        self.process_remote_commands(ctx);
+
+        // 2. Handle drag-and-drop files anywhere onto window
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            self.open_track_path(&path);
+        }
+
+        // 3. Global keyboard shortcuts (when no text field has focus)
+        let wants_kb = ctx.wants_keyboard_input();
+        ctx.input(|i| {
+            if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::L) {
+                self.focus_locus_input = true;
+            }
+            if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::B) {
+                self.bookmarks.push(RegionBookmark {
+                    name: format!("ROI {}", self.bookmarks.len() + 1),
+                    locus: self.viewport.locus.clone(),
+                    description: String::new(),
+                    color: [234, 179, 8],
+                });
+                self.status_message =
+                    format!("Bookmarked {}", self.viewport.locus.format_pretty());
+            }
+            if !wants_kb {
+                if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
+                    self.viewport.zoom(0.5, 0.5);
+                    self.viewport.push_history_if_changed();
+                    self.needs_refresh = true;
+                }
+                if i.key_pressed(Key::Minus) {
+                    self.viewport.zoom(2.0, 0.5);
+                    self.viewport.push_history_if_changed();
+                    self.needs_refresh = true;
+                }
+                if i.key_pressed(Key::ArrowLeft) {
+                    let frac = if i.modifiers.shift { 0.5 } else { 0.2 };
+                    let delta = -((self.viewport.locus.len() as f64 * frac).max(1.0) as i64);
+                    self.viewport.pan_bp(delta);
+                    self.viewport.push_history_if_changed();
+                    self.needs_refresh = true;
+                }
+                if i.key_pressed(Key::ArrowRight) {
+                    let frac = if i.modifiers.shift { 0.5 } else { 0.2 };
+                    let delta = (self.viewport.locus.len() as f64 * frac).max(1.0) as i64;
+                    self.viewport.pan_bp(delta);
+                    self.viewport.push_history_if_changed();
+                    self.needs_refresh = true;
+                }
+            }
+        });
+
+        if self.needs_refresh {
+            self.refresh_data();
+        }
+
+        let palette = IgvPalette::for_mode(self.theme);
+
+        // 4. Top Menu Bar + IGV Navigation Toolbar
+        TopBottomPanel::top("top_chrome").show(ctx, |ui| {
+            // Menu bar
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Open Reference FASTA...").clicked() {
+                        ui.close_menu();
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("FASTA", &["fa", "fasta", "fna", "gz", "bgz"])
+                            .pick_file()
+                        {
+                            self.open_genome_path(&p);
+                        }
+                    }
+                    if ui.button("Load CytoBand Ideogram (cytoBand.txt)...").clicked() {
+                        ui.close_menu();
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("UCSC CytoBand", &["txt", "gz", "bed"])
+                            .pick_file()
+                        {
+                            self.open_cytoband_path(&p);
+                        }
+                    }
+                    if ui.button("Open Track(s)...").clicked() {
+                        ui.close_menu();
+                        if let Some(paths) = rfd::FileDialog::new()
+                            .add_filter(
+                                "Genomics Tracks",
+                                &[
+                                    "bam", "sam", "cram", "vcf", "bcf", "bed", "bb", "bigBed",
+                                    "gff", "gff3", "gtf", "bw", "bigWig", "bedGraph", "bg", "gz",
+                                ],
+                            )
+                            .pick_files()
+                        {
+                            for p in paths {
+                                self.open_track_path(&p);
+                            }
+                        }
+                    }
+                    if ui.button("Load Demo Dataset (TP53)").clicked() {
+                        ui.close_menu();
+                        self.load_demo();
+                    }
+                    ui.separator();
+                    if ui.button("Open Session (.json)...").clicked() {
+                        ui.close_menu();
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("IGV-Rust Session", &["json"])
+                            .pick_file()
+                        {
+                            self.load_session(&p, ctx);
+                        }
+                    }
+                    if ui.button("Save Session (.json)...").clicked() {
+                        ui.close_menu();
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name("igv_session.json")
+                            .add_filter("IGV-Rust Session", &["json"])
+                            .save_file()
+                        {
+                            self.save_session(&p);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Export Snapshot (PNG HiDPI)...").clicked() {
+                        ui.close_menu();
+                        let default_name = format!(
+                            "{}_{}_{}.png",
+                            self.viewport.locus.chrom,
+                            self.viewport.locus.start,
+                            self.viewport.locus.end
+                        );
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name(default_name)
+                            .add_filter("PNG Image", &["png"])
+                            .save_file()
+                        {
+                            self.export_snapshot(&p);
+                        }
+                    }
+                    if ui.button("Export Snapshot (Vector SVG)...").clicked() {
+                        ui.close_menu();
+                        let default_name = format!(
+                            "{}_{}_{}.svg",
+                            self.viewport.locus.chrom,
+                            self.viewport.locus.start,
+                            self.viewport.locus.end
+                        );
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name(default_name)
+                            .add_filter("SVG Vector", &["svg"])
+                            .save_file()
+                        {
+                            self.export_snapshot(&p);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Clear All Tracks").clicked() {
+                        ui.close_menu();
+                        self.tracks.clear();
+                        self.inspected = None;
+                        self.status_message = "Cleared all tracks".into();
+                    }
+                    if ui.button("Quit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+
+                ui.menu_button("View", |ui| {
+                    let is_dark = self.theme == ThemeMode::Dark;
+                    if ui.checkbox(&mut { is_dark }, "Dark Theme").clicked() {
+                        self.theme = if is_dark {
+                            ThemeMode::Light
+                        } else {
+                            ThemeMode::Dark
+                        };
+                        apply_egui_theme(ctx, self.theme);
+                        ui.close_menu();
+                    }
+                    ui.checkbox(&mut self.show_translation, "3-Frame Amino Acid Translation");
+                    ui.checkbox(&mut self.show_center_line, "Show Center Guide Line");
+                    ui.separator();
+                    ui.checkbox(&mut self.show_left_panel, "Sidebar (Tracks & Bookmarks)");
+                    ui.checkbox(&mut self.show_inspector, "Inspector Panel");
+                    ui.separator();
+                    if ui.button("Expand All Alignments").clicked() {
+                        for t in &mut self.tracks {
+                            t.alignment_opts.display_mode = DisplayMode::Expanded;
+                            t.collapsed = false;
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Squish All Alignments").clicked() {
+                        for t in &mut self.tracks {
+                            t.alignment_opts.display_mode = DisplayMode::Squished;
+                            t.collapsed = false;
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.button("Collapse All Tracks").clicked() {
+                        for t in &mut self.tracks {
+                            t.alignment_opts.display_mode = DisplayMode::Collapsed;
+                            t.collapsed = true;
+                        }
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("Regions", |ui| {
+                    if ui.button("Add Current View as ROI / Bookmark").clicked() {
+                        self.bookmarks.push(RegionBookmark {
+                            name: format!("ROI {}", self.bookmarks.len() + 1),
+                            locus: self.viewport.locus.clone(),
+                            description: String::new(),
+                            color: [234, 179, 8],
+                        });
+                        self.show_left_panel = true;
+                        self.left_tab = LeftTab::Bookmarks;
+                        ui.close_menu();
+                    }
+                    if ui.button("Import ROIs from BED...").clicked() {
+                        ui.close_menu();
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("BED", &["bed"])
+                            .pick_file()
+                        {
+                            match import_bookmarks_bed(&p) {
+                                Ok(bms) => {
+                                    let n = bms.len();
+                                    self.bookmarks.extend(bms);
+                                    self.show_left_panel = true;
+                                    self.left_tab = LeftTab::Bookmarks;
+                                    self.status_message = format!("Imported {} ROIs", n);
+                                }
+                                Err(e) => self.status_message = format!("Import failed: {}", e),
+                            }
+                        }
+                    }
+                    if ui.button("Export ROIs to BED...").clicked() {
+                        ui.close_menu();
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name("igv_regions.bed")
+                            .add_filter("BED", &["bed"])
+                            .save_file()
+                        {
+                            match export_bookmarks_bed(&self.bookmarks, &p) {
+                                Ok(()) => {
+                                    self.status_message = format!("Exported ROIs to {}", p.display())
+                                }
+                                Err(e) => self.status_message = format!("Export failed: {}", e),
+                            }
+                        }
+                    }
+                });
+
+                ui.menu_button("Tools", |ui| {
+                    if ui.button("Copy Reference Sequence (Forward)").clicked() {
+                        ctx.copy_text(String::from_utf8_lossy(&self.ref_seq_cache).into_owned());
+                        self.status_message =
+                            format!("Copied {} bp forward sequence", self.ref_seq_cache.len());
+                        ui.close_menu();
+                    }
+                    if ui.button("Copy Reference Sequence (RevComp)").clicked() {
+                        let rc = reverse_complement(&self.ref_seq_cache);
+                        ctx.copy_text(String::from_utf8_lossy(&rc).into_owned());
+                        self.status_message =
+                            format!("Copied {} bp reverse complement", rc.len());
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Run IGV Batch Script...").clicked() {
+                        ui.close_menu();
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Batch Script", &["txt", "bat", "igv"])
+                            .pick_file()
+                        {
+                            match parse_batch_file(&p) {
+                                Ok(cmds) => {
+                                    let n = cmds.len();
+                                    self.pending_commands.extend(cmds);
+                                    self.status_message = format!("Queued {} batch commands", n);
+                                }
+                                Err(e) => self.status_message = format!("Batch error: {}", e),
+                            }
+                        }
+                    }
+                });
+
+                ui.menu_button("Help", |ui| {
+                    if ui.button("Keyboard Shortcuts & Socket Commands").clicked() {
+                        self.show_shortcuts_modal = true;
+                        ui.close_menu();
+                    }
+                });
+
+                // Right-aligned genome indicator
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Genome: {}", self.genome.name))
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
+
+            ui.separator();
+
+            // Classic IGV Navigation Toolbar
+            ui.horizontal(|ui| {
+                // Sidebar toggle
+                let sb_btn = ui
+                    .selectable_label(self.show_left_panel, "☰")
+                    .on_hover_text("Toggle Tracks & Bookmarks sidebar");
+                if sb_btn.clicked() {
+                    self.show_left_panel = !self.show_left_panel;
+                }
+
+                // History Back / Forward
+                if ui
+                    .add_enabled(self.viewport.can_go_back(), egui::Button::new("◀"))
+                    .on_hover_text("Back in navigation history")
+                    .clicked()
+                {
+                    if self.viewport.go_back(&self.genome.chromosomes) {
+                        self.needs_refresh = true;
+                    }
+                }
+                if ui
+                    .add_enabled(self.viewport.can_go_forward(), egui::Button::new("▶"))
+                    .on_hover_text("Forward in navigation history")
+                    .clicked()
+                {
+                    if self.viewport.go_forward(&self.genome.chromosomes) {
+                        self.needs_refresh = true;
+                    }
+                }
+
+                // Chromosome dropdown
+                let cur_chr = self.viewport.locus.chrom.clone();
+                egui::ComboBox::from_id_salt("chr_combo")
+                    .selected_text(&cur_chr)
+                    .width(92.0)
+                    .show_ui(ui, |ui| {
+                        for c in self.genome.chromosomes.clone() {
+                            if ui
+                                .selectable_label(
+                                    c.name == cur_chr,
+                                    format!("{} ({})", c.name, format_span(c.length)),
+                                )
+                                .clicked()
+                            {
+                                let next = GenomicLocus::new(
+                                    c.name.clone(),
+                                    1,
+                                    c.length.min(10_000),
+                                );
+                                self.navigate_to(next);
+                            }
+                        }
+                    });
+
+                // Locus / Gene search input
+                let locus_edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.locus_input)
+                        .desired_width(235.0)
+                        .hint_text("chr17:4120-5960 or Gene (e.g. TP53)"),
+                );
+                if self.focus_locus_input {
+                    locus_edit.request_focus();
+                    self.focus_locus_input = false;
+                }
+                if locus_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    let q = self.locus_input.clone();
+                    self.navigate_by_query(&q);
+                }
+                if ui.button("Go").clicked() {
+                    let q = self.locus_input.clone();
+                    self.navigate_by_query(&q);
+                }
+
+                // Inline autocomplete popover when typing a gene name
+                if locus_edit.has_focus() {
+                    let suggestions = self.search_gene_suggestions(&self.locus_input);
+                    if !suggestions.is_empty() {
+                        egui::Area::new(ui.id().with("gene_autocomplete"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(locus_edit.rect.left_bottom() + egui::vec2(0.0, 2.0))
+                            .show(ctx, |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                    for (gname, gloc) in suggestions {
+                                        if ui
+                                            .selectable_label(
+                                                false,
+                                                format!("{}  ({})", gname, gloc.format_pretty()),
+                                            )
+                                            .clicked()
+                                        {
+                                            let pad = (gloc.len() / 6).max(80);
+                                            self.navigate_to(GenomicLocus::new(
+                                                gloc.chrom,
+                                                gloc.start.saturating_sub(pad).max(1),
+                                                gloc.end + pad,
+                                            ));
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                }
+
+                ui.separator();
+
+                // Zoom controls
+                if ui.button("−").on_hover_text("Zoom Out 2x (-)").clicked() {
+                    self.viewport.zoom(2.0, 0.5);
+                    self.viewport.push_history_if_changed();
+                    self.needs_refresh = true;
+                }
+                if ui.button("+").on_hover_text("Zoom In 2x (+)").clicked() {
+                    self.viewport.zoom(0.5, 0.5);
+                    self.viewport.push_history_if_changed();
+                    self.needs_refresh = true;
+                }
+                if ui
+                    .button("100bp")
+                    .on_hover_text("Zoom to single-base resolution (100 bp)")
+                    .clicked()
+                {
+                    let c = self.viewport.locus.center();
+                    self.navigate_to(GenomicLocus::new(
+                        self.viewport.locus.chrom.clone(),
+                        c.saturating_sub(50).max(1),
+                        c + 49,
+                    ));
+                }
+                if ui
+                    .button("All")
+                    .on_hover_text("Zoom out to full chromosome")
+                    .clicked()
+                {
+                    self.navigate_to(GenomicLocus::new(
+                        self.viewport.locus.chrom.clone(),
+                        1,
+                        self.viewport.chrom_len,
+                    ));
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let insp_btn = ui
+                        .selectable_label(self.show_inspector, "Inspector")
+                        .on_hover_text("Toggle Inspector Panel");
+                    if insp_btn.clicked() {
+                        self.show_inspector = !self.show_inspector;
+                    }
+
+                    let theme_icon = if self.theme == ThemeMode::Dark { "☀" } else { "🌙" };
+                    if ui
+                        .button(theme_icon)
+                        .on_hover_text("Switch Light / Dark theme")
+                        .clicked()
+                    {
+                        self.theme = if self.theme == ThemeMode::Dark {
+                            ThemeMode::Light
+                        } else {
+                            ThemeMode::Dark
+                        };
+                        apply_egui_theme(ctx, self.theme);
+                    }
+
+                    if ui
+                        .button("📷 PNG")
+                        .on_hover_text("Export HiDPI PNG snapshot")
+                        .clicked()
+                    {
+                        let default_name = format!(
+                            "{}_{}_{}.png",
+                            self.viewport.locus.chrom,
+                            self.viewport.locus.start,
+                            self.viewport.locus.end
+                        );
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name(default_name)
+                            .add_filter("PNG Image", &["png"])
+                            .save_file()
+                        {
+                            self.export_snapshot(&p);
+                        }
+                    }
+
+                    if ui
+                        .button("★ ROI")
+                        .on_hover_text("Bookmark current region (Cmd/Ctrl+B)")
+                        .clicked()
+                    {
+                        self.bookmarks.push(RegionBookmark {
+                            name: format!("ROI {}", self.bookmarks.len() + 1),
+                            locus: self.viewport.locus.clone(),
+                            description: String::new(),
+                            color: [234, 179, 8],
+                        });
+                        self.show_left_panel = true;
+                        self.left_tab = LeftTab::Bookmarks;
+                        self.status_message =
+                            format!("Bookmarked {}", self.viewport.locus.format_pretty());
+                    }
+                });
+            });
+        });
+
+        // 5. Left Sidebar: Track Manager + Bookmarks / ROI Manager
+        if self.show_left_panel {
+            SidePanel::left("left_sidebar")
+                .resizable(true)
+                .default_width(250.0)
+                .width_range(200.0..=380.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.left_tab, LeftTab::Tracks, "Tracks");
+                        ui.selectable_value(
+                            &mut self.left_tab,
+                            LeftTab::Bookmarks,
+                            format!("ROIs ({})", self.bookmarks.len()),
+                        );
+                    });
+                    ui.separator();
+
+                    match self.left_tab {
+                        LeftTab::Tracks => self.draw_track_manager(ui),
+                        LeftTab::Bookmarks => self.draw_bookmarks_manager(ui),
+                    }
+                });
+        }
+
+        // 6. Right Inspector Panel
+        if self.show_inspector {
+            SidePanel::right("right_inspector")
+                .resizable(true)
+                .default_width(310.0)
+                .width_range(240.0..=540.0)
+                .show(ctx, |ui| {
+                    match draw_inspector_panel(
+                        ui,
+                        self.inspected.as_ref(),
+                        &self.genome,
+                        &mut self.inspector_state,
+                        self.theme,
+                    ) {
+                        InspectorAction::None => {}
+                        InspectorAction::Goto(loc) => self.navigate_to(loc),
+                        InspectorAction::CopyText { text, label } => {
+                            ctx.copy_text(text);
+                            self.status_message = format!("Copied {}", label);
+                        }
+                        InspectorAction::SaveFasta {
+                            default_name,
+                            content,
+                        } => {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_file_name(default_name)
+                                .add_filter("FASTA", &["fa", "fasta"])
+                                .save_file()
+                            {
+                                match std::fs::write(&p, content) {
+                                    Ok(()) => {
+                                        self.status_message =
+                                            format!("Saved FASTA to {}", p.display());
+                                    }
+                                    Err(e) => {
+                                        self.status_message = format!("Save FASTA failed: {}", e);
+                                    }
+                                }
+                            }
+                        }
+                        InspectorAction::Close => {
+                            self.show_inspector = false;
+                        }
+                    }
+                });
+        }
+
+        // 7. Bottom Status Bar
+        TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let msg = if !self.hover_status.is_empty() {
+                    &self.hover_status
+                } else {
+                    &self.status_message
+                };
+                ui.label(RichText::new(msg).small());
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(ref remote) = self.remote {
+                        ui.label(RichText::new(&remote.status).small().weak());
+                        ui.separator();
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{} tracks | {}",
+                            self.tracks.len(),
+                            format_span(self.viewport.locus.len())
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+            });
+        });
+
+        // 8. Central IGV Viewport (Welcome screen if completely empty, else Ideogram + Ruler + Reference + Tracks)
+        self.hover_status.clear();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(palette.canvas_bg))
+            .show(ctx, |ui| {
+                if self.genome.chromosomes.is_empty() && self.tracks.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(100.0);
+                        ui.heading("IGV-Rust — Integrative Genomics Viewer");
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Drag & drop FASTA, CytoBand, BAM, CRAM, SAM, VCF/BCF, BED, BigBed, GFF3/GTF, BigWig, or BedGraph files anywhere into this window",
+                            )
+                            .weak(),
+                        );
+                        ui.add_space(20.0);
+                        ui.horizontal(|ui| {
+                            let btn_row_w = 500.0;
+                            let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
+                            ui.add_space(pad);
+                            if ui.button("📂 Open Reference FASTA...").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("FASTA", &["fa", "fasta", "fna", "gz", "bgz"])
+                                    .pick_file()
+                                {
+                                    self.open_genome_path(&p);
+                                }
+                            }
+                            if ui.button("🧬 Open Track(s)...").clicked() {
+                                if let Some(paths) = rfd::FileDialog::new()
+                                    .add_filter(
+                                        "Genomics Tracks",
+                                        &[
+                                            "bam", "sam", "cram", "vcf", "bcf", "bed", "bb",
+                                            "bigBed", "gff", "gff3", "gtf", "bw", "bigWig",
+                                            "bedGraph", "bg", "gz",
+                                        ],
+                                    )
+                                    .pick_files()
+                                {
+                                    for p in paths {
+                                        self.open_track_path(&p);
+                                    }
+                                }
+                            }
+                            if ui.button("📄 Open Session...").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("IGV-Rust Session", &["json"])
+                                    .pick_file()
+                                {
+                                    self.load_session(&p, ctx);
+                                }
+                            }
+                        });
+                        ui.add_space(14.0);
+                        if ui
+                            .small_button("Load Built-in TP53 Demo Dataset")
+                            .clicked()
+                        {
+                            self.load_demo();
+                        }
+                    });
+                    return;
+                }
+
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+                let hover_x = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x);
+
+                // Ideogram
+                if let Some(jump) = draw_ideogram(
+                    ui,
+                    &self.viewport,
+                    &self.cytobands,
+                    &palette,
+                    self.left_header_width,
+                ) {
+                    self.navigate_to(jump);
+                }
+
+                // Ruler (with drag-to-zoom)
+                if let Some(zoom_loc) = draw_ruler(
+                    ui,
+                    &self.viewport,
+                    &palette,
+                    self.left_header_width,
+                    &mut self.ruler_drag_start,
+                    hover_x,
+                ) {
+                    self.navigate_to(zoom_loc);
+                }
+
+                // Reference sequence + 3-frame translation
+                let (_, copy_req) = draw_reference_sequence(
+                    ui,
+                    &self.viewport,
+                    &self.ref_seq_cache,
+                    &palette,
+                    self.left_header_width,
+                    self.show_translation,
+                    &mut self.reverse_ref_strand,
+                );
+                if let Some(is_rev) = copy_req {
+                    let seq = if is_rev {
+                        reverse_complement(&self.ref_seq_cache)
+                    } else {
+                        self.ref_seq_cache.clone()
+                    };
+                    ctx.copy_text(String::from_utf8_lossy(&seq).into_owned());
+                    self.status_message = format!(
+                        "Copied {} bp ({})",
+                        seq.len(),
+                        if is_rev { "revcomp" } else { "forward" }
+                    );
+                }
+
+                // Track Stack
+                let mut remove_id = None;
+                let mut move_up = None;
+                let mut move_down = None;
+                let mut pan_bp = 0i64;
+                let mut zoom_ev = None;
+                let mut drag_done = false;
+
+                if self.tracks.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(48.0);
+                        ui.heading("No Tracks Loaded");
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Drag & drop BAM / CRAM / SAM / VCF / BCF / BED / BigBed / GFF3 / GTF / BigWig / BedGraph files here",
+                            )
+                            .weak(),
+                        );
+                        ui.add_space(12.0);
+                        if ui.button("🧬 Open Track(s)...").clicked() {
+                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                for p in paths {
+                                    self.open_track_path(&p);
+                                }
+                            }
+                        }
+                    });
+                } else {
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                            for idx in 0..self.tracks.len() {
+                                if !self.tracks[idx].visible {
+                                    continue;
+                                }
+                                let inter = draw_track(
+                                    ui,
+                                    &mut self.tracks[idx],
+                                    &self.viewport,
+                                    &palette,
+                                    &self.bookmarks,
+                                    self.left_header_width,
+                                    self.show_center_line,
+                                    hover_x,
+                                    idx,
+                                );
+                                if let Some(item) = inter.inspected {
+                                    self.inspected = Some(item);
+                                    self.show_inspector = true;
+                                }
+                                if let Some(hs) = inter.hover_status {
+                                    self.hover_status = hs;
+                                }
+                                if inter.remove_track_id.is_some() {
+                                    remove_id = inter.remove_track_id;
+                                }
+                                if inter.move_up_id.is_some() {
+                                    move_up = inter.move_up_id;
+                                }
+                                if inter.move_down_id.is_some() {
+                                    move_down = inter.move_down_id;
+                                }
+                                if inter.pan_delta_bp != 0 {
+                                    pan_bp = inter.pan_delta_bp;
+                                }
+                                if inter.zoom_event.is_some() {
+                                    zoom_ev = inter.zoom_event;
+                                }
+                                if inter.drag_finished {
+                                    drag_done = true;
+                                }
+                            }
+                        });
+                }
+
+                // Apply track list mutations & navigation events
+                if let Some(id) = remove_id {
+                    self.tracks.retain(|t| t.id != id);
+                }
+                if let Some(id) = move_up {
+                    if let Some(pos) = self.tracks.iter().position(|t| t.id == id) {
+                        if pos > 0 {
+                            self.tracks.swap(pos, pos - 1);
+                        }
+                    }
+                }
+                if let Some(id) = move_down {
+                    if let Some(pos) = self.tracks.iter().position(|t| t.id == id) {
+                        if pos + 1 < self.tracks.len() {
+                            self.tracks.swap(pos, pos + 1);
+                        }
+                    }
+                }
+                if pan_bp != 0 {
+                    self.viewport.pan_bp(pan_bp);
+                    self.needs_refresh = true;
+                }
+                if drag_done {
+                    self.viewport.push_history_if_changed();
+                }
+                if let Some((factor, anchor)) = zoom_ev {
+                    self.viewport.zoom(factor, anchor);
+                    self.viewport.push_history_if_changed();
+                    self.needs_refresh = true;
+                }
+            });
+
+        // 9. Shortcuts & Socket Help Modal
+        if self.show_shortcuts_modal {
+            egui::Window::new("IGV-Rust Guide & Remote Socket Control")
+                .open(&mut self.show_shortcuts_modal)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.heading("Navigation & Controls");
+                    ui.label("• Drag horizontally on any track to pan");
+                    ui.label("• Drag on the genomic ruler to zoom into a selected interval");
+                    ui.label("• Double-click on a track to zoom in 2x at cursor");
+                    ui.label("• Ctrl/Cmd + Mouse Wheel (or trackpad pinch) to zoom smoothly");
+                    ui.label("• + / - keys to zoom in / out; Left / Right arrows to pan (Shift for 50%)");
+                    ui.label("• Right-click any track for Color By, Sort By, Group By, Sashimi, Scale options");
+                    ui.label("• Click any read, variant, gene, or coverage bar to open it in the Inspector");
+                    ui.label("• Drag & drop FASTA/BAM/SAM/CRAM/VCF/BCF/BED/BigBed/GFF3/GTF/BigWig/BedGraph files");
+
+                    ui.separator();
+                    ui.heading("IGV-Compatible Local TCP Socket (Port 60151)");
+                    ui.label("Send commands from terminal or scripts (e.g., nc 127.0.0.1 60151):");
+                    ui.code(
+                        "genome /path/to/hg38.fa\nload /path/to/sample.bam\ngoto chr17:4200-4600\nsort base\nexpand | squish | collapse\nsnapshotDirectory /tmp/snaps\nsnapshot tp53_exon5.png",
+                    );
+                });
+        }
+
+        // Poll periodically for remote TCP commands even while window is idle
+        if self.remote.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+impl IgvApp {
+    fn draw_track_manager(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.small_button("+ Add Track").clicked() {
+                if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                    for p in paths {
+                        self.open_track_path(&p);
+                    }
+                }
+            }
+            if ui.small_button("Demo").clicked() {
+                self.load_demo();
+            }
+        });
+        ui.separator();
+
+        let mut swap_pair: Option<(usize, usize)> = None;
+        let mut remove_idx: Option<usize> = None;
+
+        ScrollArea::vertical().show(ui, |ui| {
+            let count = self.tracks.len();
+            for i in 0..count {
+                let t = &mut self.tracks[i];
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        let prev_vis = t.visible;
+                        ui.checkbox(&mut t.visible, "");
+                        if t.visible != prev_vis && t.visible {
+                            self.needs_refresh = true;
+                        }
+                        ui.label(RichText::new(t.kind.badge()).monospace().small().strong());
+                        ui.label(RichText::new(&t.name).small());
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("H:").small().weak());
+                        ui.add(egui::Slider::new(&mut t.height, 45.0..=500.0).show_value(false));
+                        if i > 0 && ui.small_button("↑").clicked() {
+                            swap_pair = Some((i, i - 1));
+                        }
+                        if i + 1 < count && ui.small_button("↓").clicked() {
+                            swap_pair = Some((i, i + 1));
+                        }
+                        if ui.small_button("✕").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                });
+            }
+        });
+
+        if let Some((a, b)) = swap_pair {
+            self.tracks.swap(a, b);
+        }
+        if let Some(idx) = remove_idx {
+            self.tracks.remove(idx);
+        }
+    }
+
+    fn draw_bookmarks_manager(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_bookmark_name)
+                    .desired_width(140.0)
+                    .hint_text("ROI label..."),
+            );
+            if ui.small_button("+ Save").clicked() {
+                let name = if self.new_bookmark_name.trim().is_empty() {
+                    format!("ROI {}", self.bookmarks.len() + 1)
+                } else {
+                    self.new_bookmark_name.trim().to_string()
+                };
+                self.bookmarks.push(RegionBookmark {
+                    name,
+                    locus: self.viewport.locus.clone(),
+                    description: String::new(),
+                    color: [234, 179, 8],
+                });
+                self.new_bookmark_name.clear();
+            }
+        });
+        ui.separator();
+
+        let mut goto_loc: Option<GenomicLocus> = None;
+        let mut del_idx: Option<usize> = None;
+
+        ScrollArea::vertical().show(ui, |ui| {
+            for (i, bm) in self.bookmarks.iter().enumerate() {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        if ui.link(RichText::new(&bm.name).strong().small()).clicked() {
+                            goto_loc = Some(bm.locus.clone());
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("✕").clicked() {
+                                del_idx = Some(i);
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{}:{}-{}",
+                            bm.locus.chrom,
+                            format_bp_number(bm.locus.start),
+                            format_bp_number(bm.locus.end)
+                        ))
+                        .monospace()
+                        .small()
+                        .weak(),
+                    );
+                    if !bm.description.is_empty() {
+                        ui.label(RichText::new(&bm.description).small());
+                    }
+                });
+            }
+        });
+
+        if let Some(loc) = goto_loc {
+            self.navigate_to(loc);
+        }
+        if let Some(idx) = del_idx {
+            self.bookmarks.remove(idx);
+        }
+    }
+}
+
+fn apply_egui_theme(ctx: &egui::Context, mode: ThemeMode) {
+    match mode {
+        ThemeMode::Light => ctx.set_visuals(egui::Visuals::light()),
+        ThemeMode::Dark => ctx.set_visuals(egui::Visuals::dark()),
+    }
+}
+
+fn default_demo_bookmarks() -> Vec<RegionBookmark> {
+    vec![
+        RegionBookmark {
+            name: "TP53 Exon5 SNP (rs28934576)".into(),
+            locus: GenomicLocus::new("chr17", 4330, 4445),
+            description: "Heterozygous somatic SNV + 3bp inframe deletion".into(),
+            color: [234, 179, 8],
+        },
+        RegionBookmark {
+            name: "TP53 Exon6 SNP & 4bp INS".into(),
+            locus: GenomicLocus::new("chr17", 5610, 5750),
+            description: "Homozygous SNP rs1042522 + novel 4bp insertion".into(),
+            color: [234, 179, 8],
+        },
+        RegionBookmark {
+            name: "Full TP53 Locus + Sashimi".into(),
+            locus: GenomicLocus::new("chr17", 2300, 8000),
+            description: "Overview of TP53-201, TP53-202, and exon-skipping junctions".into(),
+            color: [59, 130, 246],
+        },
+    ]
+}
