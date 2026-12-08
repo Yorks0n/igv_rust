@@ -1,6 +1,6 @@
 [package]
 name = "igv-rust"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A fast, native Rust Integrative Genomics Viewer (IGV) desktop client"
 license = "MIT"
