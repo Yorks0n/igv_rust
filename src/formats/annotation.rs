@@ -85,11 +85,27 @@ pub fn pack_features(features: &[AnnotationFeature], collapsed: bool) -> Vec<Vec
     rows
 }
 
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub display: String,
+    pub matched_key: String,
+    pub locus: GenomicLocus,
+    pub rank: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchEntry {
+    key_lower: String,
+    key_raw: String,
+    display: String,
+    locus: GenomicLocus,
+}
+
 pub enum AnnotationSource {
     /// Loaded in-memory sorted by chromosome (fast for BED, GFF3, GTF up to hundreds of thousands of features).
     IndexedMemory {
         by_chrom: HashMap<String, Vec<AnnotationFeature>>,
-        name_index: HashMap<String, GenomicLocus>,
+        search_entries: Vec<SearchEntry>,
     },
     /// BigBed binary indexed file (`.bb` / `.bigBed`) via `bigtools`
     BigBed {
@@ -100,16 +116,69 @@ pub enum AnnotationSource {
 
 impl AnnotationSource {
     pub fn from_features(features: Vec<AnnotationFeature>) -> Self {
+        Self::from_features_with_extra_index(features, Vec::new())
+    }
+
+    fn from_features_with_extra_index(
+        features: Vec<AnnotationFeature>,
+        extra_entries: Vec<SearchEntry>,
+    ) -> Self {
         let mut by_chrom: HashMap<String, Vec<AnnotationFeature>> = HashMap::new();
-        let mut name_index: HashMap<String, GenomicLocus> = HashMap::new();
+        let mut search_entries: Vec<SearchEntry> = extra_entries;
+        let mut seen: std::collections::HashSet<(String, String, u64, u64)> =
+            std::collections::HashSet::new();
+
+        for e in &search_entries {
+            seen.insert((
+                e.key_lower.clone(),
+                e.locus.chrom.clone(),
+                e.locus.start,
+                e.locus.end,
+            ));
+        }
+
+        let mut push_key = |raw_key: &str, display: &str, loc: &GenomicLocus| {
+            let trimmed = raw_key.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                return;
+            }
+            for variant in expand_id_variants(trimmed) {
+                let lower = variant.to_ascii_lowercase();
+                if lower.len() < 2 {
+                    continue;
+                }
+                let dedup = (lower.clone(), loc.chrom.clone(), loc.start, loc.end);
+                if seen.insert(dedup) {
+                    search_entries.push(SearchEntry {
+                        key_lower: lower,
+                        key_raw: variant,
+                        display: display.to_string(),
+                        locus: loc.clone(),
+                    });
+                }
+            }
+        };
 
         for feat in features {
-            let lower_name = feat.name.to_ascii_lowercase();
-            if !lower_name.is_empty() && lower_name != "." {
-                name_index
-                    .entry(lower_name)
-                    .or_insert_with(|| GenomicLocus::new(feat.chrom.clone(), feat.start, feat.end));
+            let loc = GenomicLocus::new(feat.chrom.clone(), feat.start, feat.end);
+            let disp = if feat.name.is_empty() || feat.name == "." {
+                feat.id.clone()
+            } else {
+                feat.name.clone()
+            };
+
+            push_key(&feat.name, &disp, &loc);
+            push_key(&feat.id, &disp, &loc);
+
+            for (ak, av) in &feat.attributes {
+                if is_searchable_attr(ak) {
+                    // Comma-separated attributes like Alias=foo,bar or Parent=g1,g2
+                    for part in av.split(',') {
+                        push_key(part, &disp, &loc);
+                    }
+                }
             }
+
             let key = canonical_chrom(&feat.chrom);
             by_chrom.entry(key).or_default().push(feat);
         }
@@ -119,7 +188,7 @@ impl AnnotationSource {
 
         Self::IndexedMemory {
             by_chrom,
-            name_index,
+            search_entries,
         }
     }
 
@@ -180,6 +249,7 @@ impl AnnotationSource {
         let mut transcripts: HashMap<String, AnnotationFeature> = HashMap::new();
         let mut standalone: Vec<AnnotationFeature> = Vec::new();
         let mut gene_names: HashMap<String, String> = HashMap::new();
+        let mut gene_entries: Vec<SearchEntry> = Vec::new();
 
         for (line_idx, line) in reader.lines().enumerate() {
             let line = line?;
@@ -225,11 +295,33 @@ impl AnnotationSource {
 
             let ftype_lower = ftype.to_ascii_lowercase();
             if ftype_lower == "gene" {
-                if let Some(id) = attr_get("ID").or_else(|| attr_get("gene_id")) {
-                    let gname = attr_get("Name")
-                        .or_else(|| attr_get("gene_name"))
-                        .unwrap_or_else(|| id.clone());
-                    gene_names.insert(id, gname);
+                let loc = GenomicLocus::new(chrom.clone(), start, end);
+                let gid = attr_get("ID").or_else(|| attr_get("gene_id"));
+                let gname = attr_get("Name")
+                    .or_else(|| attr_get("gene_name"))
+                    .or_else(|| attr_get("gene"))
+                    .or_else(|| gid.clone())
+                    .unwrap_or_else(|| format!("gene_{}", line_idx));
+                if let Some(ref id) = gid {
+                    gene_names.insert(id.clone(), gname.clone());
+                }
+                // Index gene-level IDs, names, locus_tag, Alias directly with the full gene span!
+                for (ak, av) in &attrs {
+                    if is_searchable_attr(ak) {
+                        for part in av.split(',') {
+                            for variant in expand_id_variants(part.trim()) {
+                                let lower = variant.to_ascii_lowercase();
+                                if lower.len() >= 2 {
+                                    gene_entries.push(SearchEntry {
+                                        key_lower: lower,
+                                        key_raw: variant,
+                                        display: format!("{} (gene)", gname),
+                                        locus: loc.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -349,44 +441,79 @@ impl AnnotationSource {
             tx.subfeatures.sort_by_key(|s| (s.start, s.end));
         }
         all.extend(standalone);
-        Ok(Self::from_features(all))
+        Ok(Self::from_features_with_extra_index(all, gene_entries))
     }
 
     pub fn lookup_name(&self, query: &str) -> Option<GenomicLocus> {
-        let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return None;
-        }
-        match self {
-            Self::IndexedMemory { name_index, .. } => {
-                if let Some(loc) = name_index.get(&q) {
-                    return Some(loc.clone());
-                }
-                // Prefix match fallback
-                name_index
-                    .iter()
-                    .find(|(k, _)| k.starts_with(&q))
-                    .map(|(_, v)| v.clone())
-            }
-            Self::BigBed { .. } => None,
-        }
+        self.search_names(query, 1).into_iter().next().map(|h| h.locus)
     }
 
-    pub fn search_names(&self, query: &str, limit: usize) -> Vec<(String, GenomicLocus)> {
+    /// Ranked fuzzy/partial search across gene IDs, transcript IDs, names, locus tags, and aliases.
+    /// Supports exact match, prefix match, substring match, and multi-token match (case-insensitive).
+    pub fn search_names(&self, query: &str, limit: usize) -> Vec<SearchHit> {
         let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
+        if q.is_empty() || limit == 0 {
             return Vec::new();
         }
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+
         match self {
-            Self::IndexedMemory { name_index, .. } => {
-                let mut hits: Vec<(String, GenomicLocus)> = name_index
-                    .iter()
-                    .filter(|(k, _)| k.contains(&q))
-                    .take(limit)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                hits.sort_by(|a, b| a.0.cmp(&b.0));
-                hits
+            Self::IndexedMemory { search_entries, .. } => {
+                let mut candidates: Vec<(u8, usize, &SearchEntry)> = Vec::new();
+                for entry in search_entries {
+                    let rank = if entry.key_lower == q {
+                        Some(0u8)
+                    } else if entry.key_lower.starts_with(&q) {
+                        Some(1u8)
+                    } else if entry.key_lower.contains(&q) {
+                        Some(2u8)
+                    } else if tokens.len() > 1
+                        && tokens.iter().all(|t| {
+                            entry.key_lower.contains(t)
+                                || entry.display.to_ascii_lowercase().contains(t)
+                        })
+                    {
+                        Some(3u8)
+                    } else {
+                        None
+                    };
+
+                    if let Some(r) = rank {
+                        candidates.push((r, entry.key_lower.len(), entry));
+                    }
+                }
+
+                // Sort by best match rank -> shorter key -> alphabetical
+                candidates.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.key_lower.cmp(&b.2.key_lower))
+                });
+
+                // Deduplicate results pointing to the same display+locus
+                let mut out = Vec::with_capacity(limit);
+                let mut seen_loc: std::collections::HashSet<(String, String, u64, u64)> =
+                    std::collections::HashSet::new();
+                for (rank, _, entry) in candidates {
+                    let dedup = (
+                        entry.display.clone(),
+                        entry.locus.chrom.clone(),
+                        entry.locus.start,
+                        entry.locus.end,
+                    );
+                    if seen_loc.insert(dedup) {
+                        out.push(SearchHit {
+                            display: entry.display.clone(),
+                            matched_key: entry.key_raw.clone(),
+                            locus: entry.locus.clone(),
+                            rank,
+                        });
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                out
             }
             Self::BigBed { .. } => Vec::new(),
         }
@@ -543,6 +670,61 @@ fn parse_gff_attributes(raw: &str, is_gtf: bool) -> Vec<(String, String)> {
                 k.trim().to_string(),
                 v.trim().trim_matches('"').to_string(),
             ));
+        }
+    }
+    out
+}
+
+fn is_searchable_attr(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "id" | "name"
+            | "gene_id"
+            | "gene_name"
+            | "gene"
+            | "transcript_id"
+            | "transcript_name"
+            | "parent"
+            | "locus_tag"
+            | "alias"
+            | "gene_synonym"
+            | "orig_id"
+            | "ref_gene_id"
+            | "protein_id"
+    )
+}
+
+/// Generate clean search variants for an ID (e.g. `gene:ENSG00000141510.18` ->
+/// `["gene:ENSG00000141510.18", "ENSG00000141510.18", "ENSG00000141510"]`).
+fn expand_id_variants(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return out;
+    }
+    out.push(trimmed.to_string());
+
+    // Strip common GFF3 prefixes like `gene:`, `transcript:`, `rna-`, `gene-`
+    let stripped_prefix = trimmed
+        .split_once(':')
+        .map(|(_, rest)| rest)
+        .or_else(|| trimmed.strip_prefix("gene-"))
+        .or_else(|| trimmed.strip_prefix("rna-"))
+        .or_else(|| trimmed.strip_prefix("transcript-"));
+
+    if let Some(sp) = stripped_prefix {
+        if !sp.is_empty() && sp != trimmed {
+            out.push(sp.to_string());
+        }
+        // Strip `.version` suffix (e.g. ENSG00000141510.18 -> ENSG00000141510)
+        if let Some((base, ver)) = sp.rsplit_once('.') {
+            if !base.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) {
+                out.push(base.to_string());
+            }
+        }
+    } else if let Some((base, ver)) = trimmed.rsplit_once('.') {
+        if !base.is_empty() && ver.chars().all(|c| c.is_ascii_digit()) {
+            out.push(base.to_string());
         }
     }
     out

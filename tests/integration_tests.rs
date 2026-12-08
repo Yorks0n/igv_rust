@@ -351,3 +351,41 @@ fn test_jbrowse_style_feature_sequence_extraction() {
     assert_eq!(sub_plain, "ATGGCC");
     assert!(sub_fa.contains(">GENE_PLUS|CDS_1|"));
 }
+
+#[test]
+fn test_fuzzy_gene_id_and_partial_search() {
+    let dir = tempdir().unwrap();
+    let gff_path = dir.path().join("ensembl.gff3");
+    std::fs::write(
+        &gff_path,
+        "##gff-version 3\n\
+         chr1\tEnsembl\tgene\t1000\t5000\t.\t+\t.\tID=gene:ENSG00000141510.18;Name=TP53;locus_tag=LOC_TP53\n\
+         chr1\tEnsembl\tmRNA\t1000\t4800\t.\t+\t.\tID=transcript:ENST00000269305.9;Parent=gene:ENSG00000141510.18;Name=TP53-201\n\
+         chr1\tEnsembl\tCDS\t1200\t2000\t.\t+\t0\tID=cds1;Parent=transcript:ENST00000269305.9\n\
+         chr2\tEnsembl\tmRNA\t8000\t9500\t.\t+\t.\tID=transcript:ENST00000999999.1;Name=FKGP-204;gene_id=ENSG00000888888.2\n",
+    )
+    .unwrap();
+
+    let src = AnnotationSource::open_gff_or_gtf(&gff_path).unwrap();
+
+    // Exact gene ID without `gene:` prefix and without `.18` version suffix
+    let loc1 = src.lookup_name("ENSG00000141510").unwrap();
+    assert_eq!((loc1.chrom.as_str(), loc1.start, loc1.end), ("chr1", 1000, 5000));
+
+    // Partial numeric suffix of Ensembl transcript ID
+    let loc2 = src.lookup_name("269305").unwrap();
+    assert_eq!((loc2.chrom.as_str(), loc2.start, loc2.end), ("chr1", 1000, 4800));
+
+    // Partial gene name (`fkgp` matches `FKGP-204`)
+    let hits = src.search_names("fkgp", 5);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].locus.chrom, "chr2");
+
+    // Partial gene_id substring (`888888`)
+    let loc3 = src.lookup_name("888888").unwrap();
+    assert_eq!((loc3.chrom.as_str(), loc3.start, loc3.end), ("chr2", 8000, 9500));
+
+    // locus_tag lookup
+    let loc4 = src.lookup_name("loc_tp53").unwrap();
+    assert_eq!(loc4.start, 1000);
+}

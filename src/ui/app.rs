@@ -8,6 +8,7 @@ use crate::core::genome::{ReferenceGenome, reverse_complement};
 use crate::core::locus::{ChromosomeInfo, GenomicLocus, Viewport, format_bp_number, format_span};
 use crate::export::{export_png_from_svg, export_svg_file, render_viewport_svg};
 use crate::formats::alignment::DisplayMode;
+use crate::formats::annotation::SearchHit;
 use crate::formats::{Track, TrackSource};
 use crate::remote::{RemoteCommand, RemoteControlHandle, parse_batch_file, start_remote_server};
 use crate::session::{
@@ -48,6 +49,7 @@ pub struct IgvApp {
     theme: ThemeMode,
     locus_input: String,
     focus_locus_input: bool,
+    search_dropdown_open: bool,
     show_translation: bool,
     reverse_ref_strand: bool,
     show_center_line: bool,
@@ -203,6 +205,7 @@ impl IgvApp {
             theme: cfg.theme,
             locus_input,
             focus_locus_input: false,
+            search_dropdown_open: false,
             show_translation: true,
             reverse_ref_strand: false,
             show_center_line: true,
@@ -271,29 +274,42 @@ impl IgvApp {
         if trimmed.is_empty() {
             return;
         }
-        // 1. Try genomic coordinate syntax
+        // 1. Try genomic coordinate syntax first
         if let Some(locus) =
             GenomicLocus::parse(trimmed, &self.viewport.locus.chrom, &self.genome.chromosomes)
         {
             self.navigate_to(locus);
+            self.search_dropdown_open = false;
             self.status_message = format!("Navigated to {}", self.viewport.locus.format_pretty());
             return;
         }
-        // 2. Try gene/feature name lookup across annotation tracks
-        for track in &self.tracks {
-            if let TrackSource::Annotation(ref ann) = track.source {
-                if let Some(mut loc) = ann.lookup_name(trimmed) {
-                    let span = loc.len();
-                    let pad = (span / 6).max(80);
-                    loc.start = loc.start.saturating_sub(pad).max(1);
-                    loc.end = loc.end.saturating_add(pad);
-                    self.navigate_to(loc);
-                    self.status_message = format!("Jumped to gene/feature '{}'", trimmed);
-                    return;
-                }
-            }
+        // 2. Ranked fuzzy/partial gene name & ID lookup across all annotation tracks
+        let hits = self.search_gene_suggestions(trimmed, 1);
+        if let Some(best) = hits.into_iter().next() {
+            let mut loc = best.locus;
+            let span = loc.len();
+            let pad = (span / 6).max(80);
+            loc.start = loc.start.saturating_sub(pad).max(1);
+            loc.end = loc.end.saturating_add(pad);
+            self.navigate_to(loc);
+            self.search_dropdown_open = false;
+            self.status_message = if best.display.eq_ignore_ascii_case(&best.matched_key) {
+                format!(
+                    "Jumped to {} ({})",
+                    best.display,
+                    self.viewport.locus.format_pretty()
+                )
+            } else {
+                format!(
+                    "Jumped to {} [matched: {}] ({})",
+                    best.display,
+                    best.matched_key,
+                    self.viewport.locus.format_pretty()
+                )
+            };
+            return;
         }
-        self.status_message = format!("Could not resolve locus or gene '{}'", trimmed);
+        self.status_message = format!("Could not resolve locus, gene name, or ID '{}'", trimmed);
     }
 
     fn open_genome_path(&mut self, path: &Path) {
@@ -571,17 +587,37 @@ impl IgvApp {
         }
     }
 
-    fn search_gene_suggestions(&self, query: &str) -> Vec<(String, GenomicLocus)> {
-        let mut results = Vec::new();
-        if query.len() < 2 || query.contains(':') {
-            return results;
+    fn search_gene_suggestions(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        let trimmed = query.trim();
+        if trimmed.len() < 2 {
+            return Vec::new();
         }
-        for track in &self.tracks {
-            if let TrackSource::Annotation(ref ann) = track.source {
-                results.extend(ann.search_names(query, 8));
+        // Skip autocomplete only when input clearly looks like a coordinate (`chr1:1000-2000`),
+        // while still allowing GFF3 prefixes like `gene:ENSG...` or `transcript:ENST...`!
+        if let Some((_, rhs)) = trimmed.split_once(':') {
+            let rhs_t = rhs.trim();
+            if !rhs_t.is_empty()
+                && rhs_t
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ',' || c == '-' || c == '.')
+            {
+                return Vec::new();
             }
         }
-        results.truncate(8);
+
+        let mut results = Vec::new();
+        for track in &self.tracks {
+            if let TrackSource::Annotation(ref ann) = track.source {
+                results.extend(ann.search_names(trimmed, limit));
+            }
+        }
+        results.sort_by(|a, b| {
+            a.rank
+                .cmp(&b.rank)
+                .then_with(|| a.matched_key.len().cmp(&b.matched_key.len()))
+                .then_with(|| a.display.cmp(&b.display))
+        });
+        results.truncate(limit);
         results
     }
 }
@@ -955,15 +991,21 @@ impl eframe::App for IgvApp {
                         }
                     });
 
-                // Locus / Gene search input
+                // Locus / Gene / ID search input
                 let locus_edit = ui.add(
                     egui::TextEdit::singleline(&mut self.locus_input)
-                        .desired_width(235.0)
-                        .hint_text("chr17:4120-5960 or Gene (e.g. TP53)"),
+                        .desired_width(255.0)
+                        .hint_text("Locus, Gene Name, or ID (e.g. TP53, ENSG...)"),
                 );
                 if self.focus_locus_input {
                     locus_edit.request_focus();
                     self.focus_locus_input = false;
+                }
+                if locus_edit.changed() {
+                    self.search_dropdown_open = true;
+                }
+                if locus_edit.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.search_dropdown_open = false;
                 }
                 if locus_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     let q = self.locus_input.clone();
@@ -974,33 +1016,62 @@ impl eframe::App for IgvApp {
                     self.navigate_by_query(&q);
                 }
 
-                // Inline autocomplete popover when typing a gene name
-                if locus_edit.has_focus() {
-                    let suggestions = self.search_gene_suggestions(&self.locus_input);
+                // Inline ranked autocomplete popover (stays alive during clicks so clicking a candidate always works!)
+                if self.search_dropdown_open {
+                    let suggestions = self.search_gene_suggestions(&self.locus_input, 12);
                     if !suggestions.is_empty() {
-                        egui::Area::new(ui.id().with("gene_autocomplete"))
+                        let area_resp = egui::Area::new(ui.id().with("gene_autocomplete"))
                             .order(egui::Order::Foreground)
                             .fixed_pos(locus_edit.rect.left_bottom() + egui::vec2(0.0, 2.0))
                             .show(ctx, |ui| {
                                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                    for (gname, gloc) in suggestions {
-                                        if ui
-                                            .selectable_label(
-                                                false,
-                                                format!("{}  ({})", gname, gloc.format_pretty()),
-                                            )
-                                            .clicked()
-                                        {
-                                            let pad = (gloc.len() / 6).max(80);
-                                            self.navigate_to(GenomicLocus::new(
-                                                gloc.chrom,
-                                                gloc.start.saturating_sub(pad).max(1),
-                                                gloc.end + pad,
-                                            ));
+                                    ui.set_min_width(300.0);
+                                    ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                        for hit in suggestions {
+                                            let label = if hit
+                                                .display
+                                                .eq_ignore_ascii_case(&hit.matched_key)
+                                            {
+                                                format!(
+                                                    "{}   ({})",
+                                                    hit.display,
+                                                    hit.locus.format_pretty()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{}  [{}]   ({})",
+                                                    hit.display,
+                                                    hit.matched_key,
+                                                    hit.locus.format_pretty()
+                                                )
+                                            };
+                                            if ui.selectable_label(false, label).clicked() {
+                                                let pad = (hit.locus.len() / 6).max(80);
+                                                self.navigate_to(GenomicLocus::new(
+                                                    hit.locus.chrom,
+                                                    hit.locus.start.saturating_sub(pad).max(1),
+                                                    hit.locus.end + pad,
+                                                ));
+                                                self.status_message = format!(
+                                                    "Jumped to {} [{}]",
+                                                    hit.display, hit.matched_key
+                                                );
+                                                self.search_dropdown_open = false;
+                                            }
                                         }
-                                    }
+                                    });
                                 });
                             });
+
+                        // Close dropdown if user clicked outside both input and popup
+                        if !locus_edit.has_focus()
+                            && ui.input(|i| i.pointer.any_released())
+                            && !area_resp.response.contains_pointer()
+                        {
+                            self.search_dropdown_open = false;
+                        }
+                    } else if !locus_edit.has_focus() {
+                        self.search_dropdown_open = false;
                     }
                 }
 
