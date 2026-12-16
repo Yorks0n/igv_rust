@@ -6,8 +6,12 @@ pub mod variant;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use alignment::{AlignmentDisplayOptions, AlignmentQueryResult, AlignmentSource};
+use alignment::{
+    AlignmentDisplayOptions, AlignmentQueryResult, AlignmentSource, DisplayMode, PackedGroup,
+    ReadFilter, ReadGroupBy, ReadSortBy,
+};
 use annotation::{AnnotationFeature, AnnotationSource};
 use signal::{SignalBin, SignalDisplayOptions, SignalSource};
 use variant::{VariantQueryResult, VariantSource};
@@ -49,6 +53,27 @@ pub enum TrackCache {
     Error(String),
 }
 
+#[derive(PartialEq, Eq)]
+enum LayoutKey {
+    Reads(
+        u64,
+        DisplayMode,
+        ReadSortBy,
+        ReadGroupBy,
+        ReadFilter,
+        bool,
+        Option<u64>,
+    ),
+    Features(u64, bool),
+}
+
+#[derive(Default)]
+pub(crate) struct RowLayout {
+    key: Option<LayoutKey>,
+    pub groups: Vec<PackedGroup>,
+    pub features: Vec<Vec<usize>>,
+}
+
 pub struct Track {
     pub id: u64,
     pub name: String,
@@ -60,11 +85,69 @@ pub struct Track {
     pub collapsed: bool,
     pub alignment_opts: AlignmentDisplayOptions,
     pub signal_opts: SignalDisplayOptions,
-    pub source: TrackSource,
+    pub source: Arc<TrackSource>,
+    pub(crate) window: Arc<Mutex<alignment::ReadWindow>>,
+    pub(crate) revision: u64,
+    pub(crate) loading: bool,
+    pub(crate) loaded_locus: Option<crate::core::locus::GenomicLocus>,
+    pub(crate) layout: RowLayout,
     pub cache: TrackCache,
 }
 
 impl Track {
+    pub(crate) fn update_layout(&mut self, center: u64) {
+        let o = &self.alignment_opts;
+        match &self.cache {
+            TrackCache::Alignment(r) => {
+                let key = LayoutKey::Reads(
+                    self.revision,
+                    o.display_mode,
+                    o.sort_by,
+                    o.group_by.clone(),
+                    o.filter(),
+                    o.view_as_pairs,
+                    (o.sort_by == ReadSortBy::BaseAtCenter).then_some(center),
+                );
+                if self.layout.key.as_ref() != Some(&key) {
+                    self.layout.groups = alignment::pack_alignments(&r.reads, o, center);
+                    self.layout.key = Some(key);
+                }
+            }
+            TrackCache::Annotation(f) => {
+                let key = LayoutKey::Features(self.revision, self.collapsed);
+                if self.layout.key.as_ref() != Some(&key) {
+                    self.layout.features = annotation::pack_features(f, self.collapsed);
+                    self.layout.key = Some(key);
+                }
+            }
+            _ => self.layout = RowLayout::default(),
+        }
+    }
+
+    pub(crate) fn access_mode(&self) -> &'static str {
+        use alignment::AlignmentSource::*;
+        use variant::VariantSource::*;
+        match self.source.as_ref() {
+            TrackSource::Alignment(
+                Sam { .. }
+                | Bam {
+                    index_path: None, ..
+                }
+                | Cram {
+                    crai_path: None, ..
+                },
+            )
+            | TrackSource::Variant(Vcf { tbi_path: None, .. } | Bcf { csi_path: None, .. }) => {
+                "Sequential scan · no index"
+            }
+            TrackSource::Alignment(Bam { .. } | Cram { .. })
+            | TrackSource::Variant(Vcf { .. } | Bcf { .. })
+            | TrackSource::Signal(SignalSource::BigWig { .. })
+            | TrackSource::Annotation(AnnotationSource::BigBed { .. }) => "Indexed",
+            _ => "In memory",
+        }
+    }
+
     pub fn open_file(id: u64, path: &Path, fasta_path: Option<PathBuf>) -> Result<Self> {
         let lower = path.to_string_lossy().to_ascii_lowercase();
         let name = path
@@ -162,7 +245,12 @@ impl Track {
             collapsed: false,
             alignment_opts: AlignmentDisplayOptions::default(),
             signal_opts: SignalDisplayOptions::default(),
-            source: TrackSource::Alignment(source),
+            source: Arc::new(TrackSource::Alignment(source)),
+            window: Default::default(),
+            revision: 0,
+            loading: false,
+            loaded_locus: None,
+            layout: Default::default(),
             cache: TrackCache::Empty,
         }
     }
@@ -184,7 +272,12 @@ impl Track {
             collapsed: false,
             alignment_opts: AlignmentDisplayOptions::default(),
             signal_opts: SignalDisplayOptions::default(),
-            source: TrackSource::Variant(source),
+            source: Arc::new(TrackSource::Variant(source)),
+            window: Default::default(),
+            revision: 0,
+            loading: false,
+            loaded_locus: None,
+            layout: Default::default(),
             cache: TrackCache::Empty,
         }
     }
@@ -206,7 +299,12 @@ impl Track {
             collapsed: false,
             alignment_opts: AlignmentDisplayOptions::default(),
             signal_opts: SignalDisplayOptions::default(),
-            source: TrackSource::Annotation(source),
+            source: Arc::new(TrackSource::Annotation(source)),
+            window: Default::default(),
+            revision: 0,
+            loading: false,
+            loaded_locus: None,
+            layout: Default::default(),
             cache: TrackCache::Empty,
         }
     }
@@ -223,7 +321,12 @@ impl Track {
             collapsed: false,
             alignment_opts: AlignmentDisplayOptions::default(),
             signal_opts: SignalDisplayOptions::default(),
-            source: TrackSource::Signal(source),
+            source: Arc::new(TrackSource::Signal(source)),
+            window: Default::default(),
+            revision: 0,
+            loading: false,
+            loaded_locus: None,
+            layout: Default::default(),
             cache: TrackCache::Empty,
         }
     }
@@ -232,6 +335,7 @@ impl Track {
         if !self.visible {
             return;
         }
+        self.revision += 1;
         self.cache = self
             .source
             .load(chrom, start, end, ref_seq, self.alignment_opts.filter())
@@ -240,6 +344,28 @@ impl Track {
 }
 
 impl TrackSource {
+    pub(crate) fn first_region(&self) -> Option<crate::core::locus::GenomicLocus> {
+        use crate::core::locus::GenomicLocus;
+        let (chrom, start) = match self {
+            Self::Annotation(AnnotationSource::IndexedMemory { by_chrom, .. }) => {
+                let f = by_chrom
+                    .values()
+                    .filter_map(|list| list.first())
+                    .min_by_key(|f| &f.chrom)?;
+                (f.chrom.as_str(), f.start)
+            }
+            Self::Annotation(AnnotationSource::BigBed { chroms, .. }) => {
+                (chroms.first()?.as_str(), 1)
+            }
+            Self::Signal(SignalSource::BedGraphMemory { by_chrom }) => {
+                let (chr, list) = by_chrom.iter().min_by_key(|(chr, _)| *chr)?;
+                (chr.as_str(), list.first()?.start)
+            }
+            _ => return None,
+        };
+        let lo = start.saturating_sub(500).max(1);
+        Some(GenomicLocus::new(chrom, lo, lo.saturating_add(9999)))
+    }
     pub fn load(
         &self,
         chrom: &str,
@@ -248,14 +374,42 @@ impl TrackSource {
         ref_seq: &[u8],
         filter: alignment::ReadFilter,
     ) -> Result<TrackCache> {
+        self.load_window(
+            &crate::core::locus::GenomicLocus::new(chrom, start, end),
+            ref_seq,
+            filter,
+            None,
+            1000,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    pub(crate) fn load_window(
+        &self,
+        locus: &crate::core::locus::GenomicLocus,
+        ref_seq: &[u8],
+        filter: alignment::ReadFilter,
+        window: Option<&Mutex<alignment::ReadWindow>>,
+        pixels: usize,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<TrackCache> {
+        let (chrom, start, end) = (locus.chrom.as_str(), locus.start, locus.end);
         Ok(match self {
             Self::Alignment(_) if end.saturating_sub(start) >= 150_000 => {
                 TrackCache::Message("Zoom to 150 kb or less for reads and exact depth".into())
             }
             Self::Alignment(src) => {
-                TrackCache::Alignment(src.query_filtered(chrom, start, end, ref_seq, 4000, filter)?)
+                let mut window = window.map(|w| w.lock().unwrap_or_else(|e| e.into_inner()));
+                TrackCache::Alignment(src.query_window(
+                    locus,
+                    ref_seq,
+                    4000,
+                    filter,
+                    window.as_deref_mut(),
+                    cancelled,
+                )?)
             }
-            Self::Signal(src) => TrackCache::Signal(src.query(chrom, start, end, 1000)?),
+            Self::Signal(src) => TrackCache::Signal(src.query(chrom, start, end, pixels)?),
             Self::Annotation(src) => {
                 let mut detail = Vec::new();
                 let mut overview = Density::new(start, end);
@@ -276,7 +430,7 @@ impl TrackSource {
                 let mut overview = Density::new(start, end);
                 // Bound the number of genotype cells retained in cohort tracks.
                 let limit = (500_000 / src.samples().len().max(1)).clamp(1, 10000);
-                src.visit(chrom, start, end, |v| {
+                src.visit(chrom, start, end, cancelled, |v| {
                     overview.add(v.pos);
                     if overview.total <= limit {
                         detail.push(v)

@@ -10,6 +10,10 @@ use noodles::vcf::variant::io::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::core::locus::canonical_chrom;
 
@@ -84,11 +88,23 @@ pub struct VariantQueryResult {
     pub variants: Vec<VariantRecord>,
 }
 
+type Compressed = noodles::bgzf::io::Reader<File>;
+
+pub struct Indexed<R, I> {
+    reader: R,
+    header: vcf::Header,
+    index: I,
+}
+
+type VcfCache = Mutex<Option<Box<Indexed<vcf::io::Reader<Compressed>, tabix::Index>>>>;
+type BcfCache = Mutex<Option<Box<Indexed<bcf::io::Reader<Compressed>, csi::Index>>>>;
+
 pub enum VariantSource {
     /// Plain `.vcf` or `.vcf.gz` (with optional `.tbi` tabix index for O(log N) random access)
     Vcf {
         path: PathBuf,
         tbi_path: Option<PathBuf>,
+        cached: VcfCache,
         samples: Vec<String>,
         is_gz: bool,
     },
@@ -96,6 +112,7 @@ pub enum VariantSource {
     Bcf {
         path: PathBuf,
         csi_path: Option<PathBuf>,
+        cached: BcfCache,
         samples: Vec<String>,
     },
     InMemory {
@@ -117,6 +134,7 @@ impl VariantSource {
             return Ok(Self::Bcf {
                 path: path.to_path_buf(),
                 csi_path,
+                cached: Default::default(),
                 samples,
             });
         }
@@ -132,6 +150,7 @@ impl VariantSource {
         Ok(Self::Vcf {
             path: path.to_path_buf(),
             tbi_path,
+            cached: Default::default(),
             samples,
             is_gz,
         })
@@ -147,7 +166,9 @@ impl VariantSource {
 
     pub fn query(&self, chrom: &str, start: u64, end: u64) -> Result<VariantQueryResult> {
         let mut variants = Vec::new();
-        self.visit(chrom, start, end, |v| variants.push(v))?;
+        self.visit(chrom, start, end, &AtomicBool::new(false), |v| {
+            variants.push(v)
+        })?;
         Ok(VariantQueryResult {
             samples: self.samples().to_vec(),
             variants,
@@ -159,6 +180,7 @@ impl VariantSource {
         chrom: &str,
         start: u64,
         end: u64,
+        cancelled: &AtomicBool,
         mut emit: impl FnMut(VariantRecord),
     ) -> Result<()> {
         let target = canonical_chrom(chrom);
@@ -173,10 +195,37 @@ impl VariantSource {
             Self::Vcf {
                 path,
                 tbi_path: Some(idx),
+                cached,
                 samples,
                 ..
             } => {
-                query_vcf_tabix(path, idx, chrom, start, end, samples, &mut emit)?;
+                let mut guard = cached
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("VCF reader unavailable"))?;
+                if guard.is_none() {
+                    let index = tabix::fs::read(idx)
+                        .with_context(|| format!("Cannot read TBI index {}", idx.display()))?;
+                    let mut reader = vcf::io::Reader::new(Compressed::new(File::open(path)?));
+                    let header = reader.read_header()?;
+                    *guard = Some(Box::new(Indexed {
+                        reader,
+                        header,
+                        index,
+                    }));
+                }
+                let Indexed {
+                    reader,
+                    header,
+                    index,
+                } = guard.as_deref_mut().unwrap();
+                let name = resolve_tabix_chrom(chrom, index);
+                let region = variant_region(&name, start, end)?;
+                for rec in reader.query(header, &*index, &region)? {
+                    if cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    emit(convert_noodles_variant(&rec?, header, samples)?);
+                }
             }
             Self::Vcf {
                 path,
@@ -184,22 +233,66 @@ impl VariantSource {
                 samples,
                 ..
             } => {
-                scan_vcf_lines(path, *is_gz, &target, start, end, samples, &mut emit)?;
+                scan_vcf_lines(
+                    path, *is_gz, &target, start, end, samples, cancelled, &mut emit,
+                )?;
             }
             Self::Bcf {
                 path,
-                csi_path,
+                csi_path: Some(idx),
+                cached,
                 samples,
             } => {
-                query_bcf(
-                    path,
-                    csi_path.as_deref(),
-                    chrom,
-                    start,
-                    end,
-                    samples,
-                    &mut emit,
-                )?;
+                let mut guard = cached
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("BCF reader unavailable"))?;
+                if guard.is_none() {
+                    let index = csi::fs::read(idx)
+                        .with_context(|| format!("Cannot read CSI index {}", idx.display()))?;
+                    let mut reader = bcf::io::Reader::new(File::open(path)?);
+                    let header = reader.read_header()?;
+                    *guard = Some(Box::new(Indexed {
+                        reader,
+                        header,
+                        index,
+                    }));
+                }
+                let Indexed {
+                    reader,
+                    header,
+                    index,
+                } = guard.as_deref_mut().unwrap();
+                let name = header
+                    .contigs()
+                    .keys()
+                    .find(|k| *k == chrom || canonical_chrom(k) == target)
+                    .map(String::as_str)
+                    .unwrap_or(chrom);
+                let region = variant_region(name, start, end)?;
+                for rec in reader.query(header, &*index, &region)? {
+                    if cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    emit(convert_noodles_variant(&rec?, header, samples)?);
+                }
+            }
+            Self::Bcf { path, samples, .. } => {
+                let mut reader = bcf::io::reader::Builder::default().build_from_path(path)?;
+                let header = reader.read_header()?;
+                for rec in reader.records() {
+                    if cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let rec = rec?;
+                    if canonical_chrom(rec.reference_sequence_name(header.string_maps())?) != target
+                    {
+                        continue;
+                    }
+                    let vr = convert_noodles_variant(&rec, &header, samples)?;
+                    if vr.end >= start && vr.pos <= end {
+                        emit(vr);
+                    }
+                }
             }
         }
         Ok(())
@@ -236,30 +329,12 @@ fn read_vcf_samples(path: &Path, is_gz: bool) -> Result<Vec<String>> {
     Ok(Vec::new())
 }
 
-fn query_vcf_tabix(
-    path: &Path,
-    tbi_path: &Path,
-    chrom: &str,
-    start: u64,
-    end: u64,
-    samples: &[String],
-    emit: &mut impl FnMut(VariantRecord),
-) -> Result<()> {
-    let index = tabix::fs::read(tbi_path)
-        .with_context(|| format!("Cannot read TBI index {}", tbi_path.display()))?;
-    // Resolve chrom against tabix header names
-    let target = resolve_tabix_chrom(chrom, &index);
-    let mut reader = vcf::io::indexed_reader::Builder::default()
-        .set_index(index)
-        .build_from_path(path)?;
-    let header = reader.read_header()?;
-    let p_start = Position::try_from(start.max(1) as usize)?;
-    let p_end = Position::try_from(end.max(start).max(1) as usize)?;
-    let region = Region::new(target.as_str(), p_start..=p_end);
-    for rec in reader.query(&header, &region)? {
-        emit(convert_noodles_variant(&rec?, &header, samples)?);
-    }
-    Ok(())
+fn variant_region(name: &str, start: u64, end: u64) -> Result<Region> {
+    Ok(Region::new(
+        name,
+        Position::try_from(start.max(1) as usize)?
+            ..=Position::try_from(end.max(start).max(1) as usize)?,
+    ))
 }
 
 fn resolve_tabix_chrom(query: &str, index: &tabix::Index) -> String {
@@ -282,6 +357,7 @@ fn scan_vcf_lines(
     start: u64,
     end: u64,
     samples: &[String],
+    cancelled: &AtomicBool,
     emit: &mut impl FnMut(VariantRecord),
 ) -> Result<()> {
     let f = File::open(path)?;
@@ -292,6 +368,9 @@ fn scan_vcf_lines(
     };
     for line in reader.lines() {
         let line = line?;
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
         if line.starts_with('#') || line.trim().is_empty() {
             continue;
         }
@@ -305,49 +384,6 @@ fn scan_vcf_lines(
             if vr.end >= start && vr.pos <= end {
                 emit(vr);
             }
-        }
-    }
-    Ok(())
-}
-
-fn query_bcf(
-    path: &Path,
-    csi_path: Option<&Path>,
-    chrom: &str,
-    start: u64,
-    end: u64,
-    samples: &[String],
-    emit: &mut impl FnMut(VariantRecord),
-) -> Result<()> {
-    let target_canon = canonical_chrom(chrom);
-    if let Some(csi_p) = csi_path {
-        let index = csi::fs::read(csi_p)
-            .with_context(|| format!("Cannot read CSI index {}", csi_p.display()))?;
-        let mut reader = bcf::io::indexed_reader::Builder::default()
-            .set_index(index)
-            .build_from_path(path)?;
-        let header = reader.read_header()?;
-        let target = header
-            .contigs()
-            .keys()
-            .find(|k| *k == chrom || canonical_chrom(k) == target_canon)
-            .map(String::as_str)
-            .unwrap_or(chrom);
-        let region = Region::new(
-            target,
-            Position::try_from(start as usize)?..=Position::try_from(end as usize)?,
-        );
-        for rec in reader.query(&header, &region)? {
-            emit(convert_noodles_variant(&rec?, &header, samples)?);
-        }
-        return Ok(());
-    }
-    let mut reader = bcf::io::reader::Builder::default().build_from_path(path)?;
-    let header = reader.read_header()?;
-    for rec in reader.records() {
-        let vr = convert_noodles_variant(&rec?, &header, samples)?;
-        if canonical_chrom(&vr.chrom) == target_canon && vr.end >= start && vr.pos <= end {
-            emit(vr);
         }
     }
     Ok(())

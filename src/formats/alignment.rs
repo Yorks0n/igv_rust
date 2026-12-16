@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::core::locus::canonical_chrom;
+use crate::core::locus::{GenomicLocus, canonical_chrom};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CigarOp {
@@ -837,7 +838,21 @@ impl Pileup {
     }
 }
 
+struct BamReader {
+    reader: bam::io::Reader<noodles::bgzf::io::Reader<File>>,
+    header: sam::Header,
+    index: bam::bai::Index,
+}
+
+#[derive(Default)]
+pub(crate) struct ReadWindow {
+    // Private to one open track. Only complete raw windows may be reused.
+    bam: Option<BamReader>,
+    region: Option<(GenomicLocus, Vec<AlignedRead>)>,
+}
+
 /// Alignment data source backing an alignment track.
+#[derive(Clone)]
 pub enum AlignmentSource {
     Bam {
         path: PathBuf,
@@ -949,17 +964,33 @@ impl AlignmentSource {
         max_reads: usize,
         filter: ReadFilter,
     ) -> Result<AlignmentQueryResult> {
+        self.query_window(
+            &GenomicLocus::new(chrom, start, end),
+            ref_seq,
+            max_reads,
+            filter,
+            None,
+            &AtomicBool::new(false),
+        )
+    }
+
+    pub(crate) fn query_window(
+        &self,
+        locus: &GenomicLocus,
+        ref_seq: &[u8],
+        max_reads: usize,
+        filter: ReadFilter,
+        window: Option<&mut ReadWindow>,
+        cancelled: &AtomicBool,
+    ) -> Result<AlignmentQueryResult> {
+        let (chrom, start, end) = (locus.chrom.as_str(), locus.start, locus.end);
         let mut pile = Pileup::new(start, end, ref_seq);
         let mut reads = Vec::new();
         let mut total_in_region = 0;
         let mut eligible = 0usize;
-        let target = canonical_chrom(chrom);
         // Reservoir sampling only affects glyphs. Count every passing read before eviction.
         let mut rng = 0x19d3_5e71_09bc_71f1u64;
         let mut accept = |mut read: AlignedRead| {
-            if read.start > end || read.end < start || canonical_chrom(&read.chrom) != target {
-                return;
-            }
             total_in_region += 1;
             if !filter.accepts(&read) {
                 return;
@@ -979,6 +1010,85 @@ impl AlignmentSource {
                 }
             }
         };
+        if let Some(cache) = window {
+            if let Some((bounds, raw)) = &cache.region
+                && bounds.chrom == chrom
+                && bounds.start <= start
+                && bounds.end >= end
+            {
+                for read in raw.iter().filter(|r| r.start <= end && r.end >= start) {
+                    accept(read.clone());
+                }
+            } else {
+                // Indexed seeks are cheap. Avoid decoding a full extra screen on either side.
+                let pad = match self {
+                    Self::Bam {
+                        index_path: Some(_),
+                        ..
+                    }
+                    | Self::Cram {
+                        crai_path: Some(_), ..
+                    } => (locus.len() * 2 / 5).min(10_000),
+                    _ => locus.len().min(25_000),
+                };
+                let bounds =
+                    GenomicLocus::new(chrom, start.saturating_sub(pad), end.saturating_add(pad));
+                let mut raw = Some(Vec::new());
+                let mut bytes = 0;
+                self.visit(&bounds, &mut cache.bam, cancelled, |read| {
+                    bytes += read.seq.len()
+                        + read.qual.len()
+                        + read.qname.len()
+                        + read.cigar.len() * 8
+                        + read
+                            .tags
+                            .iter()
+                            .map(|(k, v)| k.len() + v.len() + 48)
+                            .sum::<usize>()
+                        + 512;
+                    if bytes > 12 * 1024 * 1024 {
+                        raw = None;
+                    }
+                    if read.start <= end && read.end >= start {
+                        if let Some(buf) = &mut raw {
+                            buf.push(read.clone());
+                        }
+                        accept(read);
+                    } else if let Some(buf) = &mut raw {
+                        buf.push(read);
+                    }
+                })?;
+                cache.region = raw.map(|reads| (bounds, reads));
+            }
+        } else {
+            self.visit(locus, &mut None, cancelled, accept)?;
+        }
+        let (coverage, junctions) = pile.finish();
+        Ok(AlignmentQueryResult {
+            reads,
+            coverage,
+            coverage_start: start,
+            junctions,
+            downsampled: eligible > max_reads,
+            total_in_region,
+            eligible,
+        })
+    }
+
+    fn visit(
+        &self,
+        locus: &GenomicLocus,
+        cached: &mut Option<BamReader>,
+        cancelled: &AtomicBool,
+        mut accept: impl FnMut(AlignedRead),
+    ) -> Result<()> {
+        let (chrom, start, end) = (locus.chrom.as_str(), locus.start, locus.end);
+        let target = canonical_chrom(chrom);
+        let mut emit = |r: AlignedRead| {
+            if r.start <= end && r.end >= start && canonical_chrom(&r.chrom) == target {
+                accept(r);
+            }
+        };
         let region = |name: &str| -> Result<Region> {
             let s = Position::try_from(start.max(1) as usize)?;
             let e = Position::try_from(end.max(start).max(1) as usize)?;
@@ -988,7 +1098,7 @@ impl AlignmentSource {
             Self::InMemory { reads } => {
                 for read in reads {
                     if read.start <= end && read.end >= start {
-                        accept(read.clone());
+                        emit(read.clone());
                     }
                 }
             }
@@ -999,23 +1109,41 @@ impl AlignmentSource {
             } => {
                 let name = match_header_chrom(chrom, header_chroms);
                 if let Some(idx) = index_path {
-                    let bai = bam::bai::fs::read(idx)
-                        .with_context(|| format!("Cannot read BAI index {}", idx.display()))?;
-                    let mut reader = bam::io::indexed_reader::Builder::default()
-                        .set_index(bai)
-                        .build_from_path(path)?;
-                    let header = reader.read_header()?;
-                    for rec in reader.query(&header, &region(&name)?)? {
-                        if let Some(r) = convert_sam_record(&rec?, &header, &name) {
-                            accept(r);
+                    if cached.is_none() {
+                        let index = bam::bai::fs::read(idx)
+                            .with_context(|| format!("Cannot read BAI index {}", idx.display()))?;
+                        let mut reader =
+                            bam::io::reader::Builder::default().build_from_path(path)?;
+                        let header = reader.read_header()?;
+                        *cached = Some(BamReader {
+                            reader,
+                            header,
+                            index,
+                        });
+                    }
+                    let BamReader {
+                        reader,
+                        header,
+                        index,
+                    } = cached.as_mut().unwrap();
+                    for rec in reader.query(header, &*index, &region(&name)?)? {
+                        if cancelled.load(Ordering::Relaxed) {
+                            anyhow::bail!("Superseded view");
+                        }
+                        if let Some(r) = convert_sam_record(&rec?, header, &name) {
+                            emit(r);
                         }
                     }
                 } else {
                     let mut reader = bam::io::reader::Builder::default().build_from_path(path)?;
                     let header = reader.read_header()?;
                     for rec in reader.records() {
-                        if let Some(r) = convert_sam_record(&rec?, &header, &name) {
-                            accept(r);
+                        if cancelled.load(Ordering::Relaxed) {
+                            anyhow::bail!("Superseded view");
+                        }
+                        let rec = rec?;
+                        if let Some(r) = convert_overlap(&rec, &header, &name, start, end)? {
+                            emit(r);
                         }
                     }
                 }
@@ -1028,8 +1156,12 @@ impl AlignmentSource {
                 let mut reader = sam::io::Reader::new(BufReader::new(File::open(path)?));
                 let header = reader.read_header()?;
                 for rec in reader.record_bufs(&header) {
-                    if let Some(r) = convert_sam_record(&rec?, &header, &name) {
-                        accept(r);
+                    if cancelled.load(Ordering::Relaxed) {
+                        anyhow::bail!("Superseded view");
+                    }
+                    let rec = rec?;
+                    if let Some(r) = convert_overlap(&rec, &header, &name, start, end)? {
+                        emit(r);
                     }
                 }
             }
@@ -1054,8 +1186,11 @@ impl AlignmentSource {
                     let mut reader = builder.build_from_path(path)?;
                     let header = reader.read_header()?;
                     for rec in reader.query(&header, &region(&name)?)? {
+                        if cancelled.load(Ordering::Relaxed) {
+                            anyhow::bail!("Superseded view");
+                        }
                         if let Some(r) = convert_sam_record(&rec?, &header, &name) {
-                            accept(r);
+                            emit(r);
                         }
                     }
                 } else {
@@ -1066,23 +1201,18 @@ impl AlignmentSource {
                     let mut reader = builder.build_from_path(path)?;
                     let header = reader.read_header()?;
                     for rec in reader.records(&header) {
-                        if let Some(r) = convert_sam_record(&rec?, &header, &name) {
-                            accept(r);
+                        if cancelled.load(Ordering::Relaxed) {
+                            anyhow::bail!("Superseded view");
+                        }
+                        let rec = rec?;
+                        if let Some(r) = convert_overlap(&rec, &header, &name, start, end)? {
+                            emit(r);
                         }
                     }
                 }
             }
         }
-        let (coverage, junctions) = pile.finish();
-        Ok(AlignmentQueryResult {
-            reads,
-            coverage,
-            coverage_start: start,
-            junctions,
-            downsampled: eligible > max_reads,
-            total_in_region,
-            eligible,
-        })
+        Ok(())
     }
 }
 
@@ -1142,6 +1272,34 @@ fn build_fasta_repository(fasta_path: &Path) -> Result<fasta::Repository> {
     let reader = fasta::io::indexed_reader::Builder::default().build_from_path(fasta_path)?;
     let adapter = fasta::repository::adapters::IndexedReader::new(reader);
     Ok(fasta::Repository::new(adapter))
+}
+
+// Reject off-screen records before copying sequences, quality scores and auxiliary tags.
+fn convert_overlap<R: SamRecordTrait>(
+    rec: &R,
+    header: &sam::Header,
+    name: &str,
+    start: u64,
+    end: u64,
+) -> Result<Option<AlignedRead>> {
+    if rec
+        .alignment_start()
+        .transpose()?
+        .is_none_or(|p| p.get() as u64 > end)
+        || rec
+            .alignment_end()
+            .transpose()?
+            .is_none_or(|p| (p.get() as u64) < start)
+    {
+        return Ok(None);
+    }
+    let Some((chrom, _)) = rec.reference_sequence(header).transpose()? else {
+        return Ok(None);
+    };
+    if chrom.as_ref() as &[u8] != name.as_bytes() {
+        return Ok(None);
+    }
+    Ok(convert_sam_record(rec, header, name))
 }
 
 fn convert_sam_record<R: SamRecordTrait>(

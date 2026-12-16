@@ -27,9 +27,7 @@ enum ReferenceBackend {
         records: HashMap<String, SimpleFaiRecord>,
     },
     BgzfFasta {
-        path: PathBuf,
-        fai_path: PathBuf,
-        gzi_path: PathBuf,
+        reader: std::sync::Mutex<fasta::io::IndexedReader<noodles::bgzf::IndexedReader<File>>>,
     },
     InMemory {
         sequences: HashMap<String, Vec<u8>>,
@@ -44,6 +42,10 @@ pub struct ReferenceGenome {
 }
 
 impl ReferenceGenome {
+    pub fn has_sequence(&self) -> bool {
+        !matches!(&self.backend,ReferenceBackend::InMemory{sequences} if sequences.is_empty())
+    }
+
     pub fn from_in_memory(name: impl Into<String>, seqs: Vec<(String, Vec<u8>)>) -> Self {
         let mut chromosomes = Vec::with_capacity(seqs.len());
         let mut map = HashMap::with_capacity(seqs.len());
@@ -97,15 +99,16 @@ impl ReferenceGenome {
                     length: r.length(),
                 })
                 .collect();
+            let compressed = noodles::bgzf::IndexedReader::new(
+                File::open(path)?,
+                noodles::bgzf::gzi::fs::read(&gzi)?,
+            );
+            let reader = std::sync::Mutex::new(fasta::io::IndexedReader::new(compressed, index));
             return Ok(Self {
                 name,
                 path: Some(path.to_path_buf()),
                 chromosomes,
-                backend: ReferenceBackend::BgzfFasta {
-                    path: path.to_path_buf(),
-                    fai_path: fai,
-                    gzi_path: gzi,
-                },
+                backend: ReferenceBackend::BgzfFasta { reader },
             });
         }
 
@@ -173,10 +176,7 @@ impl ReferenceGenome {
                 if s0 >= e0 {
                     return Ok(Vec::new());
                 }
-                Ok(seq[s0..e0]
-                    .iter()
-                    .map(|b| b.to_ascii_uppercase())
-                    .collect())
+                Ok(seq[s0..e0].iter().map(|b| b.to_ascii_uppercase()).collect())
             }
             ReferenceBackend::PlainFasta { path, records } => {
                 let rec = records
@@ -184,16 +184,10 @@ impl ReferenceGenome {
                     .ok_or_else(|| anyhow!("Missing FAI record '{}'", resolved))?;
                 fetch_plain_fasta_slice(path, rec, start, end)
             }
-            ReferenceBackend::BgzfFasta {
-                path,
-                fai_path,
-                gzi_path,
-            } => {
-                let fai = fasta::fai::fs::read(fai_path)?;
-                let gzi = noodles::bgzf::gzi::fs::read(gzi_path)?;
-                let file = File::open(path)?;
-                let bgzf_reader = noodles::bgzf::IndexedReader::new(file, gzi);
-                let mut reader = fasta::io::IndexedReader::new(bgzf_reader, fai);
+            ReferenceBackend::BgzfFasta { reader } => {
+                let mut reader = reader
+                    .lock()
+                    .map_err(|_| anyhow!("FASTA reader unavailable"))?;
                 let p_start = Position::try_from(start as usize)?;
                 let p_end = Position::try_from(end as usize)?;
                 let region = Region::new(resolved.as_str(), p_start..=p_end);

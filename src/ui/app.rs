@@ -1,5 +1,7 @@
+use super::loader::{Imports, Open, Opened};
 use egui::{Align, Key, Layout, RichText, ScrollArea, SidePanel, TopBottomPanel};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::core::color::{IgvPalette, ThemeMode};
 use crate::core::cytoband::CytoBandSet;
@@ -10,7 +12,7 @@ use crate::export::{export_png_from_svg, export_svg_file, render_viewport_svg};
 use crate::formats::alignment::DisplayMode;
 use crate::formats::annotation::SearchHit;
 use crate::formats::{Track, TrackSource};
-use crate::remote::{RemoteCommand, RemoteControlHandle, parse_batch_file, start_remote_server};
+use crate::remote::{RemoteCommand, RemoteControlHandle, parse_batch_file, start_with_repaint};
 use crate::session::{
     IgvSession, RegionBookmark, TrackSessionEntry, export_bookmarks_bed, import_bookmarks_bed,
 };
@@ -37,7 +39,11 @@ enum LeftTab {
 }
 
 pub struct IgvApp {
-    genome: ReferenceGenome,
+    genome: Arc<ReferenceGenome>,
+    loader: super::loader::Loader,
+    imports: Imports,
+    signal_pixels: usize,
+    suggestions: Option<(String, Vec<u64>, Vec<SearchHit>)>,
     cytobands: CytoBandSet,
     viewport: Viewport,
     tracks: Vec<Track>,
@@ -77,7 +83,7 @@ pub struct IgvApp {
 impl IgvApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
         let mut next_track_id = 1u64;
-        let mut status_message = String::new();
+        let mut status_message;
 
         let (genome, cytobands, tracks, initial_locus) = if cfg.load_demo {
             let demo = build_demo_dataset(&mut next_track_id);
@@ -85,75 +91,6 @@ impl IgvApp {
                 "Loaded built-in TP53 Demo Dataset (Drop FASTA/BAM/CRAM/VCF/BED/GFF/BigWig files anytime)"
                     .into();
             (demo.genome, demo.cytobands, demo.tracks, demo.initial_locus)
-        } else if cfg.genome.is_some() || !cfg.tracks.is_empty() {
-            let mut genome = if let Some(ref gpath) = cfg.genome {
-                match ReferenceGenome::open(gpath) {
-                    Ok(g) => {
-                        status_message = format!("Loaded reference {}", g.name);
-                        g
-                    }
-                    Err(e) => {
-                        status_message = format!("Failed loading reference: {}", e);
-                        ReferenceGenome::from_in_memory(
-                            "No Genome Loaded",
-                            Vec::new(),
-                        )
-                    }
-                }
-            } else {
-                ReferenceGenome::from_in_memory("No Genome Loaded", Vec::new())
-            };
-
-            let cytobands = if let Some(ref cpath) = cfg.cytoband {
-                CytoBandSet::open(cpath).unwrap_or_default()
-            } else if let Some(ref gpath) = cfg.genome {
-                CytoBandSet::find_near_fasta(gpath)
-                    .and_then(|p| CytoBandSet::open(&p).ok())
-                    .unwrap_or_default()
-            } else {
-                CytoBandSet::empty()
-            };
-
-            let fasta_path = genome.fasta_path().map(|p| p.to_path_buf());
-            let mut loaded_tracks = Vec::new();
-            for tpath in &cfg.tracks {
-                let id = next_track_id;
-                next_track_id += 1;
-                match Track::open_file(id, tpath, fasta_path.clone()) {
-                    Ok(t) => {
-                        // If no FASTA was supplied, inherit chromosomes from BAM/SAM/CRAM header!
-                        if cfg.genome.is_none() {
-                            if let TrackSource::Alignment(ref src) = t.source {
-                                let hdr_chroms = src.header_chroms();
-                                if !hdr_chroms.is_empty() && genome.chromosomes.is_empty() {
-                                    genome.chromosomes = hdr_chroms
-                                        .into_iter()
-                                        .map(|(name, length)| ChromosomeInfo { name, length })
-                                        .collect();
-                                    genome.name = "Header Contigs (No FASTA)".into();
-                                }
-                            }
-                        }
-                        loaded_tracks.push(t);
-                    }
-                    Err(e) => {
-                        status_message = format!("Track error: {}", e);
-                    }
-                }
-            }
-
-            let first_chr = genome
-                .chromosomes
-                .first()
-                .cloned()
-                .unwrap_or(ChromosomeInfo {
-                    name: "chr1".into(),
-                    length: 100_000,
-                });
-            let default_locus =
-                GenomicLocus::new(first_chr.name.clone(), 1, first_chr.length.min(10_000));
-            let initial_locus = default_locus;
-            (genome, cytobands, loaded_tracks, initial_locus)
         } else {
             // Start with a clean empty workspace; Demo Dataset is available via File menu or `--demo`
             status_message =
@@ -172,12 +109,17 @@ impl IgvApp {
         let locus_input = viewport.locus.format_pretty();
 
         let remote = if cfg.enable_socket {
-            Some(start_remote_server(cfg.port))
+            Some(start_with_repaint(cfg.port, Some(cc.egui_ctx.clone())))
         } else {
             None
         };
 
         let mut pending_commands = Vec::new();
+        if !cfg.load_demo
+            && let Some(ref q) = cfg.locus
+        {
+            pending_commands.push(RemoteCommand::Goto(q.clone()));
+        }
         if let Some(ref bpath) = cfg.batch {
             match parse_batch_file(bpath) {
                 Ok(cmds) => pending_commands.extend(cmds),
@@ -191,7 +133,11 @@ impl IgvApp {
         }
 
         let mut app = Self {
-            genome,
+            genome: Arc::new(genome),
+            loader: super::loader::Loader::new(&cc.egui_ctx),
+            imports: Imports::default(),
+            signal_pixels: 1000,
+            suggestions: None,
             cytobands,
             viewport,
             tracks,
@@ -224,38 +170,39 @@ impl IgvApp {
 
         setup_fonts(&cc.egui_ctx);
         apply_egui_theme(&cc.egui_ctx, app.theme);
-        if let Some(query) = cfg.locus.as_deref() {
-            app.navigate_by_query(query);
+        if cfg.load_demo {
+            if let Some(query) = cfg.locus.as_deref() {
+                app.navigate_by_query(query);
+            }
+        } else {
+            if let Some(path) = cfg.genome {
+                app.open_genome_path(&path);
+            }
+            if let Some(path) = cfg.cytoband {
+                app.open_cytoband_path(&path);
+            }
+            for p in cfg.tracks {
+                app.open_track_path(&p);
+            }
+            app.imports.start(&cc.egui_ctx, app.next_track_id, None);
         }
         app.refresh_data();
         app
     }
 
     fn refresh_data(&mut self) {
-        let chrom = self.viewport.locus.chrom.clone();
-        if chrom.is_empty() {
-            self.ref_seq_cache.clear();
-            self.locus_input.clear();
-            self.needs_refresh = false;
-            return;
-        }
-        let start = self.viewport.locus.start;
-        let end = self.viewport.locus.end;
-
-        // Fetch reference sequence only when span <= 150 kb (for mismatch computation & base display)
-        if self.viewport.locus.len() <= 150_000 {
-            self.ref_seq_cache = self
-                .genome
-                .fetch_sequence(&chrom, start, end)
-                .unwrap_or_default();
+        self.ref_seq_cache.clear();
+        self.loader.request(
+            self.genome.clone(),
+            &self.viewport.locus,
+            &mut self.tracks,
+            self.signal_pixels,
+        );
+        self.locus_input = if self.viewport.locus.chrom.is_empty() {
+            String::new()
         } else {
-            self.ref_seq_cache.clear();
-        }
-
-        for track in &mut self.tracks {
-            track.refresh(&chrom, start, end, &self.ref_seq_cache);
-        }
-        self.locus_input = self.viewport.locus.format_pretty();
+            self.viewport.locus.format_pretty()
+        };
         self.needs_refresh = false;
     }
 
@@ -274,9 +221,11 @@ impl IgvApp {
             return;
         }
         // 1. Try genomic coordinate syntax first
-        if let Some(locus) =
-            GenomicLocus::parse(trimmed, &self.viewport.locus.chrom, &self.genome.chromosomes)
-        {
+        if let Some(locus) = GenomicLocus::parse(
+            trimmed,
+            &self.viewport.locus.chrom,
+            &self.genome.chromosomes,
+        ) {
             self.navigate_to(locus);
             self.search_dropdown_open = false;
             self.status_message = format!("Navigated to {}", self.viewport.locus.format_pretty());
@@ -312,23 +261,35 @@ impl IgvApp {
     }
 
     fn open_genome_path(&mut self, path: &Path) {
-        match ReferenceGenome::open(path) {
-            Ok(g) => {
+        self.imports.push(Open::Reference(path.into()));
+    }
+
+    fn poll_imports(&mut self, ctx: &egui::Context) {
+        let Some(result) = self.imports.poll() else {
+            return;
+        };
+        match result {
+            Ok(Opened::Reference(g, bands)) => {
                 let first = g.chromosomes.first().cloned().unwrap_or(ChromosomeInfo {
                     name: "chr1".into(),
                     length: 100_000,
                 });
                 let loc = GenomicLocus::new(first.name.clone(), 1, first.length.min(10_000));
                 let fa_path = g.fasta_path().map(|p| p.to_path_buf());
-                self.genome = g;
-                self.cytobands = CytoBandSet::find_near_fasta(path)
-                    .and_then(|p| CytoBandSet::open(&p).ok())
-                    .unwrap_or_default();
+                self.genome = Arc::new(g);
+                self.cytobands = bands;
+                self.inspected = None;
                 self.inspector_state.invalidate();
                 // Update any CRAM tracks with new reference path
                 for t in &mut self.tracks {
-                    if let TrackSource::Alignment(ref mut src) = t.source {
-                        src.set_fasta_path(fa_path.clone());
+                    if let TrackSource::Alignment(
+                        src @ crate::formats::alignment::AlignmentSource::Cram { .. },
+                    ) = t.source.as_ref()
+                    {
+                        let mut source = src.clone();
+                        source.set_fasta_path(fa_path.clone());
+                        t.source = Arc::new(TrackSource::Alignment(source));
+                        t.window = Default::default();
                     }
                 }
                 self.viewport = Viewport::new(loc, first.length);
@@ -336,26 +297,84 @@ impl IgvApp {
                     "Loaded reference '{}' ({} contigs{})",
                     self.genome.name,
                     self.genome.chromosomes.len(),
-                    if self.cytobands.is_empty() { "" } else { ", cytoBand auto-loaded" }
+                    if self.cytobands.is_empty() {
+                        ""
+                    } else {
+                        ", cytoBand auto-loaded"
+                    }
                 );
                 self.needs_refresh = true;
             }
+            Ok(Opened::Bands(cb)) => {
+                self.cytobands = cb;
+                self.status_message = "Loaded chromosome bands".into();
+            }
+            Ok(Opened::Track(t)) => {
+                self.next_track_id += 1;
+                self.adopt_contigs(&t);
+                self.status_message = format!("Loaded {} · {}", t.name, t.access_mode());
+                self.tracks.push(*t);
+                self.needs_refresh = true;
+            }
+            Ok(Opened::Session(session, g, bands, tracks)) => {
+                self.genome = Arc::new(g);
+                self.cytobands = bands;
+                self.next_track_id += tracks.len() as u64;
+                self.inspected = None;
+                self.inspector_state.invalidate();
+                for t in &tracks {
+                    self.adopt_contigs(t);
+                }
+                self.tracks = tracks;
+                self.theme = session.theme;
+                apply_egui_theme(ctx, self.theme);
+                self.bookmarks = session.bookmarks;
+                let len = self
+                    .genome
+                    .chrom_length(&session.locus.chrom)
+                    .unwrap_or(session.locus.end.max(10000));
+                self.viewport = Viewport::new(session.locus, len);
+                self.needs_refresh = true;
+                self.status_message = "Session loaded".into();
+            }
             Err(e) => {
-                self.status_message = format!("Failed loading reference: {}", e);
+                self.status_message = format!("Load failed: {e:#}");
+                // Never run queued snapshots against a partially opened dataset.
+                self.pending_commands.clear();
+            }
+        }
+    }
+
+    fn adopt_contigs(&mut self, t: &Track) {
+        if !self.genome.chromosomes.is_empty() {
+            return;
+        }
+        let chroms = match t.source.as_ref() {
+            TrackSource::Alignment(src) => src.header_chroms(),
+            TrackSource::Signal(crate::formats::signal::SignalSource::BigWig {
+                chroms, ..
+            }) => chroms.clone(),
+            _ => Vec::new(),
+        };
+        if let Some((name, len)) = chroms.first() {
+            self.viewport = Viewport::new(GenomicLocus::new(name, 1, (*len).min(10000)), *len);
+            let mut g = ReferenceGenome::from_in_memory("Header Contigs (No FASTA)", Vec::new());
+            g.chromosomes = chroms
+                .into_iter()
+                .map(|(name, length)| ChromosomeInfo { name, length })
+                .collect();
+            self.genome = Arc::new(g);
+        } else if self.viewport.locus.chrom.is_empty() {
+            if let Some(loc) = t.source.first_region() {
+                self.viewport = Viewport::new(loc.clone(), loc.end.max(10000));
+            } else {
+                self.viewport = Viewport::new(GenomicLocus::new("chr1", 1, 10000), 10000);
             }
         }
     }
 
     fn open_cytoband_path(&mut self, path: &Path) {
-        match CytoBandSet::open(path) {
-            Ok(cb) => {
-                self.cytobands = cb;
-                self.status_message = format!("Loaded CytoBand ideogram from {}", path.display());
-            }
-            Err(e) => {
-                self.status_message = format!("Failed loading CytoBand: {}", e);
-            }
-        }
+        self.imports.push(Open::Bands(path.into()));
     }
 
     fn open_track_path(&mut self, path: &Path) {
@@ -373,52 +392,17 @@ impl IgvApp {
             self.open_cytoband_path(path);
             return;
         }
-        let id = self.next_track_id;
-        self.next_track_id += 1;
-        let fa_path = self.genome.fasta_path().map(|p| p.to_path_buf());
-        match Track::open_file(id, path, fa_path) {
-            Ok(t) => {
-                let name = t.name.clone();
-                // Adopt BAM/CRAM header chromosomes if current genome is empty/demo and user loads real BAM
-                if let TrackSource::Alignment(ref src) = t.source {
-                    if self.genome.path.is_none() && self.tracks.is_empty() {
-                        let hc = src.header_chroms();
-                        if !hc.is_empty() {
-                            self.genome.chromosomes = hc
-                                .into_iter()
-                                .map(|(name, length)| ChromosomeInfo { name, length })
-                                .collect();
-                            self.genome.name = "Header Contigs (No FASTA)".into();
-                            if let Some(first) = self.genome.chromosomes.first() {
-                                self.viewport = Viewport::new(
-                                    GenomicLocus::new(
-                                        first.name.clone(),
-                                        1,
-                                        first.length.min(10_000),
-                                    ),
-                                    first.length,
-                                );
-                            }
-                        }
-                    }
-                }
-                self.tracks.push(t);
-                self.status_message = format!("Loaded track '{}'", name);
-                self.needs_refresh = true;
-            }
-            Err(e) => {
-                self.status_message = format!("Track load failed: {}", e);
-            }
-        }
+        self.imports.push(Open::Track(path.into()));
     }
 
     fn load_demo(&mut self) {
+        self.imports = Imports::default();
         let demo = build_demo_dataset(&mut self.next_track_id);
         let chr_len = demo
             .genome
             .chrom_length(&demo.initial_locus.chrom)
             .unwrap_or(12_000);
-        self.genome = demo.genome;
+        self.genome = Arc::new(demo.genome);
         self.cytobands = demo.cytobands;
         self.tracks = demo.tracks;
         self.bookmarks = default_demo_bookmarks();
@@ -430,6 +414,10 @@ impl IgvApp {
     }
 
     fn save_session(&mut self, path: &Path) {
+        if self.imports.busy() {
+            self.status_message = "Wait for files to finish opening".into();
+            return;
+        }
         let entries: Vec<TrackSessionEntry> = self
             .tracks
             .iter()
@@ -461,41 +449,36 @@ impl IgvApp {
         }
     }
 
-    fn load_session(&mut self, path: &Path, ctx: &egui::Context) {
-        match IgvSession::load_from_file(path) {
-            Ok(session) => {
-                self.tracks.clear();
-                if let Some(ref gp) = session.genome_path {
-                    self.open_genome_path(gp);
-                }
-                let fa_path = self.genome.fasta_path().map(|p| p.to_path_buf());
-                for entry in session.tracks {
-                    let id = self.next_track_id;
-                    self.next_track_id += 1;
-                    if let Ok(mut t) = Track::open_file(id, &entry.path, fa_path.clone()) {
-                        t.name = entry.name;
-                        t.visible = entry.visible;
-                        t.height = entry.height;
-                        t.custom_color = entry.custom_color;
-                        t.collapsed = entry.collapsed;
-                        t.alignment_opts = entry.alignment_opts;
-                        t.signal_opts = entry.signal_opts;
-                        self.tracks.push(t);
-                    }
-                }
-                self.bookmarks = session.bookmarks;
-                self.theme = session.theme;
-                apply_egui_theme(ctx, self.theme);
-                self.navigate_to(session.locus);
-                self.status_message = format!("Loaded session from {}", path.display());
-            }
-            Err(e) => self.status_message = format!("Load session failed: {}", e),
-        }
+    fn load_session(&mut self, path: &Path, _ctx: &egui::Context) {
+        self.imports = Imports::default();
+        self.imports.push(Open::Session(path.into()));
     }
 
     fn export_snapshot(&mut self, path: &Path) {
+        if self.imports.busy() {
+            self.status_message = "Wait for files to finish opening".into();
+            return;
+        }
         if self.needs_refresh {
             self.refresh_data();
+        }
+        self.loader
+            .poll(&mut self.tracks, &mut self.ref_seq_cache, true);
+        if let Some(e) = &self.loader.reference_error {
+            self.status_message = format!("Snapshot failed: {e}");
+            return;
+        }
+        if let Some((name, e)) =
+            self.tracks
+                .iter()
+                .filter(|t| t.visible)
+                .find_map(|t| match &t.cache {
+                    crate::formats::TrackCache::Error(e) => Some((&t.name, e)),
+                    _ => None,
+                })
+        {
+            self.status_message = format!("Snapshot failed: {name}: {e}");
+            return;
         }
         let pal = IgvPalette::for_mode(self.theme);
         let svg = render_viewport_svg(
@@ -524,11 +507,11 @@ impl IgvApp {
                 self.pending_commands.push(cmd);
             }
         }
-        if self.pending_commands.is_empty() {
+        if self.imports.busy() || self.pending_commands.is_empty() {
             return;
         }
-        let cmds: Vec<RemoteCommand> = self.pending_commands.drain(..).collect();
-        for cmd in cmds {
+        let mut cmds = std::mem::take(&mut self.pending_commands).into_iter();
+        while let Some(cmd) = cmds.next() {
             match cmd {
                 RemoteCommand::NewSession => {
                     self.tracks.clear();
@@ -583,6 +566,10 @@ impl IgvApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+            if self.imports.busy() {
+                self.pending_commands.extend(cmds);
+                break;
+            }
         }
     }
 
@@ -593,7 +580,14 @@ impl IgvApp {
         }
         // Skip autocomplete only when input clearly looks like a coordinate (`chr1:1000-2000`),
         // while still allowing GFF3 prefixes like `gene:ENSG...` or `transcript:ENST...`!
-        if let Some((_, rhs)) = trimmed.split_once(':').filter(|_| GenomicLocus::parse(trimmed, &self.viewport.locus.chrom, &self.genome.chromosomes).is_some()) {
+        if let Some((_, rhs)) = trimmed.split_once(':').filter(|_| {
+            GenomicLocus::parse(
+                trimmed,
+                &self.viewport.locus.chrom,
+                &self.genome.chromosomes,
+            )
+            .is_some()
+        }) {
             let rhs_t = rhs.trim();
             if !rhs_t.is_empty()
                 && rhs_t
@@ -606,7 +600,7 @@ impl IgvApp {
 
         let mut results = Vec::new();
         for track in &self.tracks {
-            if let TrackSource::Annotation(ref ann) = track.source {
+            if let TrackSource::Annotation(ann) = track.source.as_ref() {
                 results.extend(ann.search_names(trimmed, limit));
             }
         }
@@ -624,6 +618,7 @@ impl IgvApp {
 impl eframe::App for IgvApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 1. Drain remote socket / batch commands
+        self.poll_imports(ctx);
         self.process_remote_commands(ctx);
 
         // 2. Handle drag-and-drop files anywhere onto window
@@ -651,8 +646,7 @@ impl eframe::App for IgvApp {
                     description: String::new(),
                     color: [234, 179, 8],
                 });
-                self.status_message =
-                    format!("Bookmarked {}", self.viewport.locus.format_pretty());
+                self.status_message = format!("Bookmarked {}", self.viewport.locus.format_pretty());
             }
             if !wants_kb {
                 if i.key_pressed(Key::Equals) || i.key_pressed(Key::Plus) {
@@ -686,6 +680,11 @@ impl eframe::App for IgvApp {
             self.refresh_data();
         }
 
+        self.loader
+            .poll(&mut self.tracks, &mut self.ref_seq_cache, false);
+        if let Some(e) = self.loader.reference_error.as_ref() {
+            self.status_message = format!("Reference unavailable: {e}");
+        }
         let palette = IgvPalette::for_mode(self.theme);
 
         // 4. Top Menu Bar + IGV Navigation Toolbar
@@ -702,7 +701,10 @@ impl eframe::App for IgvApp {
                             self.open_genome_path(&p);
                         }
                     }
-                    if ui.button("Load CytoBand Ideogram (cytoBand.txt)...").clicked() {
+                    if ui
+                        .button("Load CytoBand Ideogram (cytoBand.txt)...")
+                        .clicked()
+                    {
                         ui.close_menu();
                         if let Some(p) = rfd::FileDialog::new()
                             .add_filter("UCSC CytoBand", &["txt", "gz", "bed"])
@@ -788,6 +790,7 @@ impl eframe::App for IgvApp {
                     ui.separator();
                     if ui.button("Clear All Tracks").clicked() {
                         ui.close_menu();
+                        self.imports = Imports::default();
                         self.tracks.clear();
                         self.inspected = None;
                         self.status_message = "Cleared all tracks".into();
@@ -876,7 +879,8 @@ impl eframe::App for IgvApp {
                         {
                             match export_bookmarks_bed(&self.bookmarks, &p) {
                                 Ok(()) => {
-                                    self.status_message = format!("Exported ROIs to {}", p.display())
+                                    self.status_message =
+                                        format!("Exported ROIs to {}", p.display())
                                 }
                                 Err(e) => self.status_message = format!("Export failed: {}", e),
                             }
@@ -885,17 +889,28 @@ impl eframe::App for IgvApp {
                 });
 
                 ui.menu_button("Tools", |ui| {
-                    if ui.button("Copy Reference Sequence (Forward)").clicked() {
+                    if ui
+                        .add_enabled(
+                            !self.ref_seq_cache.is_empty(),
+                            egui::Button::new("Copy Reference Sequence (Forward)"),
+                        )
+                        .clicked()
+                    {
                         ctx.copy_text(String::from_utf8_lossy(&self.ref_seq_cache).into_owned());
                         self.status_message =
                             format!("Copied {} bp forward sequence", self.ref_seq_cache.len());
                         ui.close_menu();
                     }
-                    if ui.button("Copy Reference Sequence (RevComp)").clicked() {
+                    if ui
+                        .add_enabled(
+                            !self.ref_seq_cache.is_empty(),
+                            egui::Button::new("Copy Reference Sequence (RevComp)"),
+                        )
+                        .clicked()
+                    {
                         let rc = reverse_complement(&self.ref_seq_cache);
                         ctx.copy_text(String::from_utf8_lossy(&rc).into_owned());
-                        self.status_message =
-                            format!("Copied {} bp reverse complement", rc.len());
+                        self.status_message = format!("Copied {} bp reverse complement", rc.len());
                         ui.close_menu();
                     }
                     ui.separator();
@@ -980,11 +995,8 @@ impl eframe::App for IgvApp {
                                 )
                                 .clicked()
                             {
-                                let next = GenomicLocus::new(
-                                    c.name.clone(),
-                                    1,
-                                    c.length.min(10_000),
-                                );
+                                let next =
+                                    GenomicLocus::new(c.name.clone(), 1, c.length.min(10_000));
                                 self.navigate_to(next);
                             }
                         }
@@ -1017,7 +1029,19 @@ impl eframe::App for IgvApp {
 
                 // Inline ranked autocomplete popover (stays alive during clicks so clicking a candidate always works!)
                 if self.search_dropdown_open {
-                    let suggestions = self.search_gene_suggestions(&self.locus_input, 12);
+                    let ids: Vec<_> = self.tracks.iter().map(|t| t.id).collect();
+                    if !self
+                        .suggestions
+                        .as_ref()
+                        .is_some_and(|(q, old, _)| q == &self.locus_input && *old == ids)
+                    {
+                        self.suggestions = Some((
+                            self.locus_input.clone(),
+                            ids,
+                            self.search_gene_suggestions(&self.locus_input, 12),
+                        ));
+                    }
+                    let suggestions = self.suggestions.as_ref().unwrap().2.clone();
                     if !suggestions.is_empty() {
                         let area_resp = egui::Area::new(ui.id().with("gene_autocomplete"))
                             .order(egui::Order::Foreground)
@@ -1119,7 +1143,11 @@ impl eframe::App for IgvApp {
                         self.show_inspector = !self.show_inspector;
                     }
 
-                    let theme_icon = if self.theme == ThemeMode::Dark { "Light" } else { "Dark" };
+                    let theme_icon = if self.theme == ThemeMode::Dark {
+                        "Light"
+                    } else {
+                        "Dark"
+                    };
                     if ui
                         .button(theme_icon)
                         .on_hover_text("Switch Light / Dark theme")
@@ -1247,6 +1275,10 @@ impl eframe::App for IgvApp {
         // 7. Bottom Status Bar
         TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if self.imports.busy() {
+                    ui.spinner();
+                    ui.label("Opening files…");
+                }
                 let msg = if !self.hover_status.is_empty() {
                     &self.hover_status
                 } else {
@@ -1365,6 +1397,12 @@ impl eframe::App for IgvApp {
                     self.navigate_to(zoom_loc);
                 }
 
+                let pixels=((ui.available_width()-self.left_header_width).max(128.) as usize).div_ceil(128).min(16)*128;
+                if self.signal_pixels!=pixels {
+                    self.signal_pixels=pixels;
+                    self.needs_refresh |= self.tracks.iter().any(|t|t.kind==crate::formats::TrackKind::Signal && t.visible);
+                }
+                if self.needs_refresh {self.refresh_data();}
                 // Reference sequence + 3-frame translation
                 let (_, copy_req) = draw_reference_sequence(
                     ui,
@@ -1499,6 +1537,10 @@ impl eframe::App for IgvApp {
                 }
             });
 
+        if self.needs_refresh {
+            self.refresh_data();
+            ctx.request_repaint();
+        }
         // 9. Shortcuts & Socket Help Modal
         if self.show_shortcuts_modal {
             egui::Window::new("IGV-Rust Guide & Remote Socket Control")
@@ -1524,9 +1566,10 @@ impl eframe::App for IgvApp {
                 });
         }
 
-        // Poll periodically for remote TCP commands even while window is idle
-        if self.remote.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        self.imports
+            .start(ctx, self.next_track_id, self.genome.path.clone());
+        if !self.imports.busy() && !self.pending_commands.is_empty() {
+            ctx.request_repaint();
         }
     }
 }
@@ -1660,7 +1703,10 @@ fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     // Register optional macOS/system fallback fonts so CJK filenames & Unicode symbols never render as tofu boxes
     let candidates = [
-        ("sys_unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+        (
+            "sys_unicode",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ),
         ("sys_pingfang", "/System/Library/Fonts/PingFang.ttc"),
         ("sys_heiti", "/System/Library/Fonts/STHeiti Light.ttc"),
         ("sys_symbols", "/System/Library/Fonts/Apple Symbols.ttf"),

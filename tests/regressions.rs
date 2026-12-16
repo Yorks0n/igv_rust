@@ -68,6 +68,7 @@ chr1\t100\tvar1\tN\t<DEL>\t30\tPASS\tEND=900;AF=0.12\tGT:AD\t0/1:8,7
     csi::fs::write(dir.path().join("x.bcf.csi"), &bcf::fs::index(&binary)?)?;
     for path in [plain, gz.clone(), binary] {
         let src = VariantSource::open(&path)?;
+        assert!(src.query("chr1", 920, 1000)?.variants.is_empty());
         let result = src.query("1", 500, 600)?;
         assert_eq!(result.variants.len(), 1, "{}", path.display());
         let v = &result.variants[0];
@@ -233,4 +234,51 @@ fn demo_enter_and_cli_select_same_tp53_target() {
             "cli={cli}"
         );
     }
+}
+
+#[test]
+fn queued_imports_and_snapshots_follow_batch_order() -> anyhow::Result<()> {
+    use eframe::App;
+    use igv_rust::{
+        core::color::ThemeMode,
+        ui::app::{IgvApp, LaunchConfig},
+    };
+    let dir = tempdir()?;
+    let path = dir.path().join("marks.bed");
+    fs::write(&path, "chr17\t100\t200\tLEFT\nchr17\t5000\t5200\tRIGHT\n")?;
+    let script = dir.path().join("batch.txt");
+    fs::write(
+        &script,
+        format!(
+            "load {}\nsnapshotDirectory {}\ngoto chr17:1-350\nsnapshot a.svg\ngoto chr17:4800-5400\nsnapshot b.svg\n",
+            path.display(),
+            dir.path().display()
+        ),
+    )?;
+    let ctx = egui::Context::default();
+    let mut app = IgvApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        LaunchConfig {
+            genome: None,
+            cytoband: None,
+            tracks: vec![],
+            locus: None,
+            port: 0,
+            enable_socket: false,
+            batch: Some(script),
+            load_demo: false,
+            theme: ThemeMode::Light,
+        },
+    );
+    let mut frame = eframe::Frame::_new_kittest();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !dir.path().join("b.svg").exists() && std::time::Instant::now() < end {
+        let _ = ctx.run(Default::default(), |ctx| app.update(ctx, &mut frame));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let a = fs::read_to_string(dir.path().join("a.svg"))?;
+    let b = fs::read_to_string(dir.path().join("b.svg"))?;
+    assert!(a.contains("LEFT") && !a.contains("RIGHT"));
+    assert!(b.contains("RIGHT") && !b.contains("LEFT"));
+    Ok(())
 }

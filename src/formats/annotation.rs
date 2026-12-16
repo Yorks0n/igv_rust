@@ -106,6 +106,7 @@ pub enum AnnotationSource {
     IndexedMemory {
         by_chrom: HashMap<String, Vec<AnnotationFeature>>,
         search_entries: Vec<SearchEntry>,
+        max_ends: HashMap<String, Vec<u64>>,
     },
     /// BigBed binary indexed file (`.bb` / `.bigBed`) via `bigtools`
     BigBed { path: PathBuf, chroms: Vec<String> },
@@ -183,8 +184,26 @@ impl AnnotationSource {
             list.sort_by_key(|f| (f.start, f.end));
         }
 
+        // Prefix maximums let us skip intervals ending before the window, even with nested genes.
+        let max_ends = by_chrom
+            .iter()
+            .map(|(chr, list)| {
+                let mut high = 0;
+                (
+                    chr.clone(),
+                    list.iter()
+                        .map(|f| {
+                            high = high.max(f.end);
+                            high
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        search_entries.sort_by(|a, b| a.key_lower.cmp(&b.key_lower));
         Self::IndexedMemory {
             by_chrom,
+            max_ends,
             search_entries,
         }
     }
@@ -461,61 +480,65 @@ impl AnnotationSource {
 
         match self {
             Self::IndexedMemory { search_entries, .. } => {
-                let mut candidates: Vec<(u8, usize, &SearchEntry)> = Vec::new();
-                for entry in search_entries {
-                    let rank = if entry.key_lower == q {
-                        Some(0u8)
-                    } else if entry.key_lower.starts_with(&q) {
-                        Some(1u8)
-                    } else if entry.key_lower.contains(&q) {
-                        Some(2u8)
-                    } else if tokens.len() > 1
-                        && tokens.iter().all(|t| {
-                            entry.key_lower.contains(t)
-                                || entry.display.to_ascii_lowercase().contains(t)
-                        })
+                let first = search_entries.partition_point(|e| e.key_lower < q);
+                let prefix = search_entries[first..]
+                    .iter()
+                    .take_while(|e| e.key_lower.starts_with(&q));
+                // Keep just the best distinct hits. Prefix hits always outrank substrings.
+                let mut best: Vec<(u8, usize, &SearchEntry)> = Vec::new();
+                fn offer<'a>(
+                    best: &mut Vec<(u8, usize, &'a SearchEntry)>,
+                    e: &'a SearchEntry,
+                    rank: u8,
+                    limit: usize,
+                ) {
+                    let key = (rank, e.key_lower.len(), &e.key_lower);
+                    if best.len() == limit
+                        && best
+                            .last()
+                            .is_some_and(|(r, l, x)| (*r, *l, &x.key_lower) <= key)
                     {
-                        Some(3u8)
-                    } else {
-                        None
-                    };
-
-                    if let Some(r) = rank {
-                        candidates.push((r, entry.key_lower.len(), entry));
+                        return;
                     }
+                    if let Some(i) = best
+                        .iter()
+                        .position(|(_, _, x)| x.display == e.display && x.locus == e.locus)
+                    {
+                        let (r, l, x) = best[i];
+                        if (r, l, &x.key_lower) <= key {
+                            return;
+                        }
+                        best.remove(i);
+                    }
+                    let i = best.partition_point(|(r, l, x)| (*r, *l, &x.key_lower) <= key);
+                    best.insert(i, (rank, e.key_lower.len(), e));
+                    best.truncate(limit);
                 }
-
-                // Sort by best match rank -> shorter key -> alphabetical
-                candidates.sort_by(|a, b| {
-                    a.0.cmp(&b.0)
-                        .then_with(|| a.1.cmp(&b.1))
-                        .then_with(|| a.2.key_lower.cmp(&b.2.key_lower))
-                });
-
-                // Deduplicate results pointing to the same display+locus
-                let mut out = Vec::with_capacity(limit);
-                let mut seen_loc: std::collections::HashSet<(String, String, u64, u64)> =
-                    std::collections::HashSet::new();
-                for (rank, _, entry) in candidates {
-                    let dedup = (
-                        entry.display.clone(),
-                        entry.locus.chrom.clone(),
-                        entry.locus.start,
-                        entry.locus.end,
-                    );
-                    if seen_loc.insert(dedup) {
-                        out.push(SearchHit {
-                            display: entry.display.clone(),
-                            matched_key: entry.key_raw.clone(),
-                            locus: entry.locus.clone(),
-                            rank,
-                        });
-                        if out.len() >= limit {
-                            break;
+                for e in prefix {
+                    offer(&mut best, e, u8::from(e.key_lower != q), limit);
+                }
+                if best.len() < limit {
+                    for e in search_entries {
+                        if e.key_lower.contains(&q) {
+                            offer(&mut best, e, 2, limit);
+                        } else if tokens.len() > 1
+                            && tokens.iter().all(|t| {
+                                e.key_lower.contains(t)
+                                    || e.display.to_ascii_lowercase().contains(t)
+                            })
+                        {
+                            offer(&mut best, e, 3, limit);
                         }
                     }
                 }
-                out
+                best.into_iter()
+                    .map(|(rank, _, e)| SearchHit {
+                        display: e.display.clone(),
+                        matched_key: e.key_raw.clone(),
+                        locus: e.locus.clone(),
+                        rank,
+                    })
+                    .collect()
             }
             Self::BigBed { .. } => Vec::new(),
         }
@@ -536,9 +559,12 @@ impl AnnotationSource {
     ) -> Result<()> {
         let target_canon = canonical_chrom(chrom);
         match self {
-            Self::IndexedMemory { by_chrom, .. } => {
+            Self::IndexedMemory {
+                by_chrom, max_ends, ..
+            } => {
                 if let Some(list) = by_chrom.get(&target_canon) {
-                    for f in list {
+                    let first = max_ends[&target_canon].partition_point(|&end| end < start);
+                    for f in &list[first..] {
                         if f.start > end {
                             break;
                         }

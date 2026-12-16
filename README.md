@@ -29,12 +29,23 @@ A fast, pure-Rust desktop Integrative Genomics Viewer (IGV) built with `eframe`/
   - Quality-shaded mismatches, purple `I` insertion markers, deletion bars, and soft-clipped base overlays.
 - **Interactive Inspector Panel**: Click any read, variant, gene/feature, or coverage position to view decoded SAM flags, tags, genotypes, attributes, copy sequence, or jump to mate.
 - **Workflow & Engineering**:
-  - Built-in **TP53 Demo Dataset** loaded automatically on first launch (when no files are passed) for instant exploration.
+  - Built-in **TP53 Demo Dataset** available on the welcome screen, in the File menu, or with `--demo`.
   - Drag & drop files directly onto the window.
   - Bookmarks / Regions of Interest (ROI) manager with BED import/export.
   - Session save/load (`.json`).
   - Publication-quality **Vector SVG** and **HiDPI PNG (2x)** snapshot export.
   - **IGV-compatible Local TCP Socket Server** (default `127.0.0.1:60151`) and batch script runner (`--batch`).
+
+## Browsing large datasets
+
+File imports run in order, and tracks load in parallel. Dimmed tracks marked **Loading** show a preview of the previous overlapping window. Click a record after the loading label clears. The track header or its tooltip identifies indexed and sequential access. Reopen a track after replacing its data or index on disk.
+
+- At 150 kb or less, coverage and splice counts include every alignment passing the active filters. The displayed reads are sampled above 4,000. The header reports displayed and eligible counts.
+- Above 5,000 annotations, 10,000 variants, or the cohort detail budget of 500,000 genotype cells, zoom in for individual records. The overview counts each overlapping record at its first visible base.
+- BigWig overviews use covered-base weighted averages. Zoom summaries approximate the distribution within each summary interval. Gaps are excluded from the average.
+- Batch snapshots wait for current track data. A failed query blocks snapshot writing and displays an error.
+
+See [release notes](CHANGELOG.md) for version details.
 
 ## Build & Run
 
@@ -58,6 +69,15 @@ cargo run --release -- \
 # Start in dark theme
 cargo run --release -- --dark
 ```
+
+## Verification
+
+```bash
+cargo test --locked
+cargo test --locked --release --test viewport_bench -- --ignored --nocapture
+```
+
+The opt-in benchmark synthesizes 100,000 alignments and compares SAM, unindexed BAM and indexed BAM. It reports the first egui update and the time until the target locus and read count are available. It excludes GPU presentation. Each measurement uses 21 pans after warm-up, at 200 bp per step over a 1 kb window.
 
 ## macOS Packaging, Code Signing & Notarization
 

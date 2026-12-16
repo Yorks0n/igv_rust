@@ -32,6 +32,10 @@ pub struct RemoteControlHandle {
 /// Clients can send standard IGV commands via `nc localhost 60151` or scripts:
 /// `goto chr17:4200-4600`, `load /path/to/file.bam`, `snapshot out.png`, `sort base`, etc.
 pub fn start_remote_server(port: u16) -> RemoteControlHandle {
+    start_with_repaint(port, None)
+}
+
+pub(crate) fn start_with_repaint(port: u16, ctx: Option<egui::Context>) -> RemoteControlHandle {
     let (tx, rx) = unbounded::<RemoteCommand>();
     match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => {
@@ -39,7 +43,8 @@ pub fn start_remote_server(port: u16) -> RemoteControlHandle {
             thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
                     let tx_clone = tx.clone();
-                    thread::spawn(move || handle_client(stream, tx_clone));
+                    let ctx = ctx.clone();
+                    thread::spawn(move || handle_client(stream, tx_clone, ctx));
                 }
             });
             RemoteControlHandle {
@@ -56,7 +61,11 @@ pub fn start_remote_server(port: u16) -> RemoteControlHandle {
     }
 }
 
-fn handle_client(mut stream: std::net::TcpStream, tx: Sender<RemoteCommand>) {
+fn handle_client(
+    mut stream: std::net::TcpStream,
+    tx: Sender<RemoteCommand>,
+    ctx: Option<egui::Context>,
+) {
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
@@ -70,7 +79,12 @@ fn handle_client(mut stream: std::net::TcpStream, tx: Sender<RemoteCommand>) {
             continue;
         }
         if let Some(cmd) = parse_igv_command(trimmed) {
-            let _ = tx.send(cmd);
+            if tx.send(cmd).is_err() {
+                break;
+            }
+            if let Some(ctx) = &ctx {
+                ctx.request_repaint();
+            }
             let _ = writeln!(stream, "OK");
         } else {
             let _ = writeln!(stream, "ERROR: Unknown command '{}'", trimmed);
@@ -98,9 +112,9 @@ pub fn parse_igv_command(line: &str) -> Option<RemoteCommand> {
             Some(RemoteCommand::LoadTrack(PathBuf::from(unquoted_arg)))
         }
         "goto" if !unquoted_arg.is_empty() => Some(RemoteCommand::Goto(unquoted_arg.to_string())),
-        "snapshotdirectory" if !unquoted_arg.is_empty() => {
-            Some(RemoteCommand::SnapshotDirectory(PathBuf::from(unquoted_arg)))
-        }
+        "snapshotdirectory" if !unquoted_arg.is_empty() => Some(RemoteCommand::SnapshotDirectory(
+            PathBuf::from(unquoted_arg),
+        )),
         "snapshot" => Some(RemoteCommand::Snapshot(if unquoted_arg.is_empty() {
             None
         } else {

@@ -4,9 +4,9 @@ use crate::core::color::IgvPalette;
 use crate::core::locus::{Viewport, format_bp_number};
 use crate::export::pick_read_color;
 use crate::formats::alignment::{
-    AlignmentQueryResult, DisplayMode, ReadColorBy, ReadGroupBy, ReadSortBy, pack_alignments,
+    AlignmentQueryResult, DisplayMode, ReadColorBy, ReadGroupBy, ReadSortBy,
 };
-use crate::formats::annotation::{AnnotationFeature, Strand, SubFeatureKind, pack_features};
+use crate::formats::annotation::{AnnotationFeature, Strand, SubFeatureKind};
 use crate::formats::signal::{SignalBin, SignalScaleMode, SignalStyle};
 use crate::formats::variant::{GenotypeCall, VariantQueryResult, VariantType};
 use crate::formats::{Track, TrackCache, TrackKind};
@@ -45,6 +45,9 @@ pub fn draw_track(
     let th = track.height.clamp(42.0, 900.0);
 
     let (full_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, th), Sense::hover());
+    if !ui.is_rect_visible(full_rect) {
+        return out;
+    }
     let header_rect = Rect::from_min_max(
         full_rect.left_top(),
         Pos2::new(full_rect.left() + left_panel_w, full_rect.bottom()),
@@ -84,7 +87,10 @@ pub fn draw_track(
     while t <= viewport.locus.end {
         let tx = viewport.bp_to_x(t, data_rect.left(), data_w);
         data_painter.line_segment(
-            [Pos2::new(tx, data_rect.top()), Pos2::new(tx, data_rect.bottom())],
+            [
+                Pos2::new(tx, data_rect.top()),
+                Pos2::new(tx, data_rect.bottom()),
+            ],
             Stroke::new(1.0, palette.grid_line),
         );
         t = t.saturating_add(tick_step);
@@ -100,7 +106,10 @@ pub fn draw_track(
                 viewport.interval_to_x(bm.locus.start, bm.locus.end, data_rect.left(), data_w);
             let r = Rect::from_min_max(
                 Pos2::new(rx0.max(data_rect.left()), data_rect.top()),
-                Pos2::new(rx1.min(data_rect.right()).max(rx0 + 2.0), data_rect.bottom()),
+                Pos2::new(
+                    rx1.min(data_rect.right()).max(rx0 + 2.0),
+                    data_rect.bottom(),
+                ),
             );
             data_painter.rect_filled(r, 0.0, palette.roi_fill);
             data_painter.line_segment(
@@ -146,13 +155,8 @@ pub fn draw_track(
 
     // Ctrl/Cmd+scroll or pinch zooms genome smoothly; plain scroll scrolls track list vertically
     if data_resp.hovered() {
-        let (scroll_y, zoom_delta, mods) = ui.input(|i| {
-            (
-                i.smooth_scroll_delta.y,
-                i.zoom_delta(),
-                i.modifiers,
-            )
-        });
+        let (scroll_y, zoom_delta, mods) =
+            ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.modifiers));
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
             let anchor = ((pos.x - data_rect.left()) / data_w).clamp(0.0, 1.0) as f64;
             if (zoom_delta - 1.0).abs() > 0.005 {
@@ -164,17 +168,18 @@ pub fn draw_track(
         }
     }
 
-    let click_pos = if data_resp.clicked() {
+    let click_pos = if !track.loading && data_resp.clicked() {
         data_resp.interact_pointer_pos()
     } else {
         None
     };
-    let pointer_hover = if data_resp.hovered() {
+    let pointer_hover = if !track.loading && data_resp.hovered() {
         ui.input(|i| i.pointer.hover_pos())
     } else {
         None
     };
 
+    track.update_layout(viewport.locus.center());
     // Render specific track content
     match &track.cache {
         TrackCache::Alignment(res) => {
@@ -218,7 +223,7 @@ pub fn draw_track(
                 &mut out,
             );
         }
-        TrackCache::Signal(bins) | TrackCache::Density{bins,..} => {
+        TrackCache::Signal(bins) | TrackCache::Density { bins, .. } => {
             render_signal_canvas(
                 &data_painter,
                 data_rect,
@@ -230,11 +235,15 @@ pub fn draw_track(
                 &mut out,
             );
         }
+        TrackCache::Empty if track.loading => {}
         TrackCache::Empty | TrackCache::Message(_) => {
             data_painter.text(
                 data_rect.center(),
                 Align2::CENTER_CENTER,
-                match &track.cache { TrackCache::Message(m)=>m.as_str(), _=>"No data loaded in region" },
+                match &track.cache {
+                    TrackCache::Message(m) => m.as_str(),
+                    _ => "No data loaded in region",
+                },
                 FontId::proportional(10.5),
                 palette.text_muted,
             );
@@ -250,11 +259,24 @@ pub fn draw_track(
         }
     }
 
+    if track.loading {
+        data_painter.rect_filled(data_rect, 0., palette.canvas_bg.gamma_multiply(0.55));
+        data_painter.text(
+            data_rect.center(),
+            Align2::CENTER_CENTER,
+            "Loading…",
+            FontId::proportional(12.),
+            palette.text_primary,
+        );
+    }
     // Center guide line (classic IGV 1bp/center guide)
     if show_center_line {
         let cx = data_rect.center().x;
         data_painter.line_segment(
-            [Pos2::new(cx, data_rect.top()), Pos2::new(cx, data_rect.bottom())],
+            [
+                Pos2::new(cx, data_rect.top()),
+                Pos2::new(cx, data_rect.bottom()),
+            ],
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 120, 140, 85)),
         );
     }
@@ -263,7 +285,10 @@ pub fn draw_track(
     if let Some(hx) = hover_x {
         if hx >= data_rect.left() && hx <= data_rect.right() {
             data_painter.line_segment(
-                [Pos2::new(hx, data_rect.top()), Pos2::new(hx, data_rect.bottom())],
+                [
+                    Pos2::new(hx, data_rect.top()),
+                    Pos2::new(hx, data_rect.bottom()),
+                ],
                 Stroke::new(1.0, palette.crosshair),
             );
         }
@@ -346,19 +371,32 @@ fn draw_track_header(
     );
 
     // Subtitle metadata (read count / color mode / variant count)
-    let subtitle = match &track.cache {
-        TrackCache::Alignment(res) => format!(
-            "{} / {} reads{}",
-            res.reads.len(), res.eligible,
-            if res.downsampled { " (sampled)" } else if res.eligible<res.total_in_region { " (filtered)" } else { "" },
-        ),
-        TrackCache::Density{total,..}=>format!("{total} · density (zoom for detail)"),
-        TrackCache::Message(_)=>"Overview".into(),
-        TrackCache::Variant(res) => format!("{} variants", res.variants.len()),
-        TrackCache::Annotation(feats) => format!("{} features", feats.len()),
-        TrackCache::Signal(bins) => format!("{} bins | {:?}", bins.len(), track.signal_opts.style),
-        TrackCache::Empty => "Empty".into(),
-        TrackCache::Error(_) => "Load Error".into(),
+    let subtitle = if track.loading {
+        "Loading…".to_owned()
+    } else {
+        match &track.cache {
+            TrackCache::Alignment(res) => format!(
+                "{} / {} reads{}",
+                res.reads.len(),
+                res.eligible,
+                if res.downsampled {
+                    " (sampled)"
+                } else if res.eligible < res.total_in_region {
+                    " (filtered)"
+                } else {
+                    ""
+                },
+            ),
+            TrackCache::Density { total, .. } => format!("{total} · density (zoom for detail)"),
+            TrackCache::Message(_) => "Overview".into(),
+            TrackCache::Variant(res) => format!("{} variants", res.variants.len()),
+            TrackCache::Annotation(feats) => format!("{} features", feats.len()),
+            TrackCache::Signal(bins) => {
+                format!("{} bins | {:?}", bins.len(), track.signal_opts.style)
+            }
+            TrackCache::Empty => "Empty".into(),
+            TrackCache::Error(_) => "Load Error".into(),
+        }
     };
     painter.text(
         Pos2::new(header_rect.left() + 8.0, header_rect.top() + 31.0),
@@ -368,6 +406,15 @@ fn draw_track_header(
         palette.text_muted,
     );
 
+    if header_rect.height() >= 56.0 && track.kind != TrackKind::Variant {
+        painter.text(
+            Pos2::new(header_rect.left() + 8., header_rect.top() + 46.),
+            Align2::LEFT_CENTER,
+            track.access_mode(),
+            FontId::proportional(9.5),
+            palette.text_muted,
+        );
+    }
     let header_resp = ui.interact(
         header_rect,
         ui.id().with(("track_header", track.id)),
@@ -376,7 +423,11 @@ fn draw_track_header(
     header_resp.context_menu(|ui| {
         draw_track_context_menu(ui, track, out);
     });
-    header_resp.on_hover_text(format!("{}\nRight-click for track options", track.name));
+    header_resp.on_hover_text(format!(
+        "{}\n{}\nRight-click for track options",
+        track.name,
+        track.access_mode()
+    ));
 }
 
 fn draw_track_context_menu(ui: &mut Ui, track: &mut Track, out: &mut TrackInteraction) {
@@ -386,49 +437,158 @@ fn draw_track_context_menu(ui: &mut Ui, track: &mut Track, out: &mut TrackIntera
     match track.kind {
         TrackKind::Alignment => {
             ui.menu_button("Display Mode", |ui| {
-                ui.radio_value(&mut track.alignment_opts.display_mode, DisplayMode::Expanded, "Expanded");
-                ui.radio_value(&mut track.alignment_opts.display_mode, DisplayMode::Squished, "Squished");
-                ui.radio_value(&mut track.alignment_opts.display_mode, DisplayMode::Collapsed, "Collapsed");
+                ui.radio_value(
+                    &mut track.alignment_opts.display_mode,
+                    DisplayMode::Expanded,
+                    "Expanded",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.display_mode,
+                    DisplayMode::Squished,
+                    "Squished",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.display_mode,
+                    DisplayMode::Collapsed,
+                    "Collapsed",
+                );
             });
 
             ui.menu_button("Color Alignments By", |ui| {
-                ui.radio_value(&mut track.alignment_opts.color_by, ReadColorBy::InsertSizeAndPairOrientation, "Insert Size & Pair Orientation");
-                ui.radio_value(&mut track.alignment_opts.color_by, ReadColorBy::Strand, "Read Strand");
-                ui.radio_value(&mut track.alignment_opts.color_by, ReadColorBy::FirstOfPairStrand, "First-of-Pair Strand");
-                ui.radio_value(&mut track.alignment_opts.color_by, ReadColorBy::InsertSize, "Insert Size");
-                ui.radio_value(&mut track.alignment_opts.color_by, ReadColorBy::PairOrientation, "Pair Orientation");
-                ui.radio_value(&mut track.alignment_opts.color_by, ReadColorBy::ReadGroup, "Read Group (RG)");
-                ui.radio_value(&mut track.alignment_opts.color_by, ReadColorBy::MapQ, "Mapping Quality (MAPQ)");
-                ui.radio_value(&mut track.alignment_opts.color_by, ReadColorBy::Default, "No Color (Gray)");
+                ui.radio_value(
+                    &mut track.alignment_opts.color_by,
+                    ReadColorBy::InsertSizeAndPairOrientation,
+                    "Insert Size & Pair Orientation",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.color_by,
+                    ReadColorBy::Strand,
+                    "Read Strand",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.color_by,
+                    ReadColorBy::FirstOfPairStrand,
+                    "First-of-Pair Strand",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.color_by,
+                    ReadColorBy::InsertSize,
+                    "Insert Size",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.color_by,
+                    ReadColorBy::PairOrientation,
+                    "Pair Orientation",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.color_by,
+                    ReadColorBy::ReadGroup,
+                    "Read Group (RG)",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.color_by,
+                    ReadColorBy::MapQ,
+                    "Mapping Quality (MAPQ)",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.color_by,
+                    ReadColorBy::Default,
+                    "No Color (Gray)",
+                );
             });
 
             ui.menu_button("Sort Alignments By", |ui| {
-                ui.radio_value(&mut track.alignment_opts.sort_by, ReadSortBy::Start, "Start Location");
-                ui.radio_value(&mut track.alignment_opts.sort_by, ReadSortBy::BaseAtCenter, "Base at Center");
-                ui.radio_value(&mut track.alignment_opts.sort_by, ReadSortBy::Strand, "Strand");
-                ui.radio_value(&mut track.alignment_opts.sort_by, ReadSortBy::MapQ, "Mapping Quality");
-                ui.radio_value(&mut track.alignment_opts.sort_by, ReadSortBy::InsertSize, "Insert Size");
-                ui.radio_value(&mut track.alignment_opts.sort_by, ReadSortBy::ReadGroup, "Read Group");
+                ui.radio_value(
+                    &mut track.alignment_opts.sort_by,
+                    ReadSortBy::Start,
+                    "Start Location",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.sort_by,
+                    ReadSortBy::BaseAtCenter,
+                    "Base at Center",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.sort_by,
+                    ReadSortBy::Strand,
+                    "Strand",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.sort_by,
+                    ReadSortBy::MapQ,
+                    "Mapping Quality",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.sort_by,
+                    ReadSortBy::InsertSize,
+                    "Insert Size",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.sort_by,
+                    ReadSortBy::ReadGroup,
+                    "Read Group",
+                );
             });
 
             ui.menu_button("Group Alignments By", |ui| {
-                ui.radio_value(&mut track.alignment_opts.group_by, ReadGroupBy::None, "None");
-                ui.radio_value(&mut track.alignment_opts.group_by, ReadGroupBy::Strand, "Read Strand");
-                ui.radio_value(&mut track.alignment_opts.group_by, ReadGroupBy::ReadGroup, "Read Group (RG)");
-                ui.radio_value(&mut track.alignment_opts.group_by, ReadGroupBy::PairOrientation, "Pair Orientation");
-                ui.radio_value(&mut track.alignment_opts.group_by, ReadGroupBy::FirstOfPairStrand, "First-of-Pair Strand");
+                ui.radio_value(
+                    &mut track.alignment_opts.group_by,
+                    ReadGroupBy::None,
+                    "None",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.group_by,
+                    ReadGroupBy::Strand,
+                    "Read Strand",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.group_by,
+                    ReadGroupBy::ReadGroup,
+                    "Read Group (RG)",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.group_by,
+                    ReadGroupBy::PairOrientation,
+                    "Pair Orientation",
+                );
+                ui.radio_value(
+                    &mut track.alignment_opts.group_by,
+                    ReadGroupBy::FirstOfPairStrand,
+                    "First-of-Pair Strand",
+                );
             });
 
             ui.separator();
             ui.checkbox(&mut track.alignment_opts.view_as_pairs, "View as Pairs");
-            ui.checkbox(&mut track.alignment_opts.show_coverage, "Show Coverage Histogram");
-            ui.checkbox(&mut track.alignment_opts.show_sashimi, "Show Splice Junctions (Sashimi)");
-            ui.checkbox(&mut track.alignment_opts.show_soft_clips, "Show Soft-Clipped Bases");
-            ui.checkbox(&mut track.alignment_opts.show_all_bases, "Show All Bases (High Zoom)");
+            ui.checkbox(
+                &mut track.alignment_opts.show_coverage,
+                "Show Coverage Histogram",
+            );
+            ui.checkbox(
+                &mut track.alignment_opts.show_sashimi,
+                "Show Splice Junctions (Sashimi)",
+            );
+            ui.checkbox(
+                &mut track.alignment_opts.show_soft_clips,
+                "Show Soft-Clipped Bases",
+            );
+            ui.checkbox(
+                &mut track.alignment_opts.show_all_bases,
+                "Show All Bases (High Zoom)",
+            );
             ui.separator();
-            ui.checkbox(&mut track.alignment_opts.hide_duplicates, "Filter PCR Duplicates");
-            ui.checkbox(&mut track.alignment_opts.hide_secondary, "Filter Secondary Alignments");
-            ui.checkbox(&mut track.alignment_opts.hide_supplementary, "Filter Supplementary");
+            ui.checkbox(
+                &mut track.alignment_opts.hide_duplicates,
+                "Filter PCR Duplicates",
+            );
+            ui.checkbox(
+                &mut track.alignment_opts.hide_secondary,
+                "Filter Secondary Alignments",
+            );
+            ui.checkbox(
+                &mut track.alignment_opts.hide_supplementary,
+                "Filter Supplementary",
+            );
             ui.horizontal(|ui| {
                 ui.label("Min MAPQ:");
                 ui.add(egui::DragValue::new(&mut track.alignment_opts.min_mapq).range(0..=60));
@@ -446,11 +606,17 @@ fn draw_track_context_menu(ui: &mut Ui, track: &mut Track, out: &mut TrackIntera
                     ui.close_menu();
                 }
                 if ui.button("Fixed [0, 50]").clicked() {
-                    track.signal_opts.scale_mode = SignalScaleMode::Fixed { min: 0.0, max: 50.0 };
+                    track.signal_opts.scale_mode = SignalScaleMode::Fixed {
+                        min: 0.0,
+                        max: 50.0,
+                    };
                     ui.close_menu();
                 }
                 if ui.button("Fixed [-5, 5]").clicked() {
-                    track.signal_opts.scale_mode = SignalScaleMode::Fixed { min: -5.0, max: 5.0 };
+                    track.signal_opts.scale_mode = SignalScaleMode::Fixed {
+                        min: -5.0,
+                        max: 5.0,
+                    };
                     ui.close_menu();
                 }
                 if ui.button("Log1p Scale").clicked() {
@@ -505,7 +671,13 @@ fn render_alignment_canvas(
             Pos2::new(x_left, cur_y),
             Pos2::new(rect.right(), cur_y + cov_h),
         );
-        let max_cov = res.coverage.iter().map(|c| c.total).max().unwrap_or(1).max(1);
+        let max_cov = res
+            .coverage
+            .iter()
+            .map(|c| c.total)
+            .max()
+            .unwrap_or(1)
+            .max(1);
 
         let len = res.coverage.len();
         let step = (len / 1200).max(1);
@@ -609,7 +781,13 @@ fn render_alignment_canvas(
     if opts.show_sashimi && !res.junctions.is_empty() {
         let sash_h = 34.0f32;
         let base_y = cur_y + sash_h;
-        let max_j = res.junctions.iter().map(|j| j.count).max().unwrap_or(1).max(1);
+        let max_j = res
+            .junctions
+            .iter()
+            .map(|j| j.count)
+            .max()
+            .unwrap_or(1)
+            .max(1);
 
         for j in &res.junctions {
             let x0 = vp.bp_to_x(j.start, x_left, width);
@@ -658,7 +836,7 @@ fn render_alignment_canvas(
     }
 
     // 3. Packed Reads Rows
-    let groups = pack_alignments(&res.reads, opts, vp.locus.center());
+    let groups = &track.layout.groups;
     let row_h = match opts.display_mode {
         DisplayMode::Expanded => 11.0f32,
         DisplayMode::Squished => 5.0f32,
@@ -676,7 +854,10 @@ fn render_alignment_canvas(
         }
         if let Some(lbl) = &group.label {
             painter.line_segment(
-                [Pos2::new(x_left, cur_y + 1.0), Pos2::new(rect.right(), cur_y + 1.0)],
+                [
+                    Pos2::new(x_left, cur_y + 1.0),
+                    Pos2::new(rect.right(), cur_y + 1.0),
+                ],
                 Stroke::new(0.8, pal.track_border),
             );
             painter.text(
@@ -689,7 +870,7 @@ fn render_alignment_canvas(
             cur_y += 14.0;
         }
 
-        for row in group.rows {
+        for row in &group.rows {
             if cur_y + row_h > rect.bottom() {
                 break;
             }
@@ -710,7 +891,7 @@ fn render_alignment_canvas(
                     }
                 }
 
-                for r_idx in item.read_indices {
+                for &r_idx in &item.read_indices {
                     let read = &res.reads[r_idx];
                     let (rx0, rx1) = vp.interval_to_x(read.start, read.end, x_left, width);
                     if rx1 < x_left || rx0 > rect.right() {
@@ -801,7 +982,10 @@ fn render_alignment_canvas(
                                 continue;
                             }
                             let (sc_start, sc_end) = if sc.is_left {
-                                (sc.ref_pos.saturating_sub(sc_len), sc.ref_pos.saturating_sub(1))
+                                (
+                                    sc.ref_pos.saturating_sub(sc_len),
+                                    sc.ref_pos.saturating_sub(1),
+                                )
                             } else {
                                 (sc.ref_pos, sc.ref_pos + sc_len - 1)
                             };
@@ -833,14 +1017,8 @@ fn render_alignment_canvas(
                             }
                             painter.line_segment(
                                 [
-                                    Pos2::new(
-                                        if sc.is_left { sx1 } else { sx0 },
-                                        cur_y,
-                                    ),
-                                    Pos2::new(
-                                        if sc.is_left { sx1 } else { sx0 },
-                                        cur_y + row_h,
-                                    ),
+                                    Pos2::new(if sc.is_left { sx1 } else { sx0 }, cur_y),
+                                    Pos2::new(if sc.is_left { sx1 } else { sx0 }, cur_y + row_h),
                                 ],
                                 Stroke::new(1.2, pal.read_softclip_border),
                             );
@@ -911,7 +1089,10 @@ fn render_alignment_canvas(
                             Stroke::new(2.0, pal.read_insertion),
                         );
                         painter.line_segment(
-                            [Pos2::new(ix - 2.5, cur_y + 0.5), Pos2::new(ix + 2.5, cur_y + 0.5)],
+                            [
+                                Pos2::new(ix - 2.5, cur_y + 0.5),
+                                Pos2::new(ix + 2.5, cur_y + 0.5),
+                            ],
                             Stroke::new(1.5, pal.read_insertion),
                         );
                         painter.line_segment(
@@ -1016,13 +1197,14 @@ fn render_variant_canvas(
         if let Some(hp) = hover_pos {
             if col_hit.contains(hp) {
                 out.hover_status = Some(format!(
-                    "Variant {} ({}:{}) {}>{} | AF {:.1}% | {}",
+                    "Variant {} ({}:{}) {}>{} | ALT1 AF {} | {}",
                     v.id,
                     v.chrom,
                     format_bp_number(v.pos),
                     v.ref_allele,
                     v.alt_alleles.join(","),
-                    v.allele_freq.unwrap_or(0.0) * 100.0,
+                    v.allele_freq
+                        .map_or_else(|| "unknown".to_owned(), |af| format!("{:.1}%", af * 100.)),
                     v.filter
                 ));
             }
@@ -1053,7 +1235,10 @@ fn render_variant_canvas(
 
             // Subtle row separator
             painter.line_segment(
-                [Pos2::new(x_left, ry + row_h), Pos2::new(rect.right(), ry + row_h)],
+                [
+                    Pos2::new(x_left, ry + row_h),
+                    Pos2::new(rect.right(), ry + row_h),
+                ],
                 Stroke::new(0.4, pal.grid_line),
             );
 
@@ -1092,7 +1277,7 @@ fn render_annotation_canvas(
 ) {
     let x_left = rect.left();
     let width = rect.width();
-    let rows = pack_features(feats, track.collapsed);
+    let rows = &track.layout.features;
     let row_h = 26.0f32;
     let mut cur_y = rect.top() + 6.0;
 
@@ -1102,7 +1287,7 @@ fn render_annotation_canvas(
         }
         let mid_y = cur_y + 6.0;
 
-        for idx in row {
+        for &idx in row {
             let f = &feats[idx];
             let (x0, x1) = vp.interval_to_x(f.start, f.end, x_left, width);
             if x1 < x_left || x0 > rect.right() {

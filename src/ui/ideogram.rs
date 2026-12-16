@@ -39,7 +39,11 @@ pub fn draw_ideogram(
     painter.text(
         Pos2::new(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
-        format!("{} ({})", viewport.locus.chrom, format_span(viewport.chrom_len)),
+        format!(
+            "{} ({})",
+            viewport.locus.chrom,
+            format_span(viewport.chrom_len)
+        ),
         FontId::proportional(11.5),
         palette.text_primary,
     );
@@ -48,7 +52,11 @@ pub fn draw_ideogram(
         Pos2::new(rect.left() + left_panel_w + 8.0, rect.top() + 5.0),
         Pos2::new(rect.right() - 8.0, rect.bottom() - 5.0),
     );
-    let response = ui.interact(bar_rect, ui.id().with("ideogram_bar"), Sense::click_and_drag());
+    let response = ui.interact(
+        bar_rect,
+        ui.id().with("ideogram_bar"),
+        Sense::click_and_drag(),
+    );
     let chr_len = viewport.chrom_len.max(1) as f64;
     let mut hover_tip: Option<String> = None;
 
@@ -131,7 +139,10 @@ pub fn draw_ideogram(
         for step in 1..10 {
             let tx = bar_rect.left() + (step as f32 / 10.0) * bar_rect.width();
             painter.line_segment(
-                [Pos2::new(tx, bar_rect.top() + 3.0), Pos2::new(tx, bar_rect.bottom() - 3.0)],
+                [
+                    Pos2::new(tx, bar_rect.top() + 3.0),
+                    Pos2::new(tx, bar_rect.bottom() - 3.0),
+                ],
                 Stroke::new(0.8, palette.track_border),
             );
         }
@@ -163,10 +174,20 @@ pub fn draw_ideogram(
     let vx0 = bar_rect.left() + f0 * bar_rect.width();
     let vx1 = (bar_rect.left() + f1 * bar_rect.width()).max(vx0 + 4.0);
     let vp_rect = Rect::from_min_max(
-        Pos2::new(vx0.clamp(bar_rect.left(), bar_rect.right() - 4.0), bar_rect.top() - 2.0),
-        Pos2::new(vx1.clamp(bar_rect.left() + 4.0, bar_rect.right()), bar_rect.bottom() + 2.0),
+        Pos2::new(
+            vx0.clamp(bar_rect.left(), bar_rect.right() - 4.0),
+            bar_rect.top() - 2.0,
+        ),
+        Pos2::new(
+            vx1.clamp(bar_rect.left() + 4.0, bar_rect.right()),
+            bar_rect.bottom() + 2.0,
+        ),
     );
-    painter.rect_filled(vp_rect, 1.5, Color32::from_rgba_unmultiplied(239, 68, 68, 70));
+    painter.rect_filled(
+        vp_rect,
+        1.5,
+        Color32::from_rgba_unmultiplied(239, 68, 68, 70),
+    );
     painter.rect_stroke(
         vp_rect,
         1.5,
@@ -214,7 +235,11 @@ pub fn draw_ruler(
         Pos2::new(rect.left() + left_panel_w, rect.top()),
         rect.right_bottom(),
     );
-    let response = ui.interact(data_rect, ui.id().with("genomic_ruler"), Sense::click_and_drag());
+    let response = ui.interact(
+        data_rect,
+        ui.id().with("genomic_ruler"),
+        Sense::click_and_drag(),
+    );
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, palette.header_bg);
@@ -247,7 +272,10 @@ pub fn draw_ruler(
         let tx = viewport.bp_to_x(t, data_rect.left(), data_w);
         if tx >= data_rect.left() && tx <= data_rect.right() {
             painter.line_segment(
-                [Pos2::new(tx, rect.bottom() - 7.0), Pos2::new(tx, rect.bottom())],
+                [
+                    Pos2::new(tx, rect.bottom() - 7.0),
+                    Pos2::new(tx, rect.bottom()),
+                ],
                 Stroke::new(1.0, palette.ruler_tick),
             );
             painter.text(
@@ -268,9 +296,14 @@ pub fn draw_ruler(
     }
     if let Some(start_x) = *ruler_drag_start {
         if let Some(cur_pos) = ui.input(|i| i.pointer.hover_pos()) {
-            let x0 = start_x.min(cur_pos.x).clamp(data_rect.left(), data_rect.right());
-            let x1 = start_x.max(cur_pos.x).clamp(data_rect.left(), data_rect.right());
-            let sel_rect = Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
+            let x0 = start_x
+                .min(cur_pos.x)
+                .clamp(data_rect.left(), data_rect.right());
+            let x1 = start_x
+                .max(cur_pos.x)
+                .clamp(data_rect.left(), data_rect.right());
+            let sel_rect =
+                Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1, rect.bottom()));
             painter.rect_filled(sel_rect, 0.0, palette.highlight_region);
             painter.rect_stroke(
                 sel_rect,
@@ -324,7 +357,11 @@ pub fn draw_reference_sequence(
     let show_aa = show_translation && px_per_bp >= 3.0 && !ref_seq.is_empty();
     let seq_h = 20.0;
     let aa_row_h = 13.0;
-    let height = if show_aa { seq_h + 3.0 * aa_row_h + 4.0 } else { seq_h + 4.0 };
+    let height = if show_aa {
+        seq_h + 3.0 * aa_row_h + 4.0
+    } else {
+        seq_h + 4.0
+    };
 
     let (rect, response) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
     let data_rect = Rect::from_min_max(
@@ -335,7 +372,10 @@ pub fn draw_reference_sequence(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, palette.canvas_bg);
     painter.rect_filled(
-        Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + left_panel_w, rect.bottom())),
+        Rect::from_min_max(
+            rect.left_top(),
+            Pos2::new(rect.left() + left_panel_w, rect.bottom()),
+        ),
         0.0,
         palette.header_bg,
     );
@@ -352,9 +392,20 @@ pub fn draw_reference_sequence(
     );
 
     // Left label & strand flip click target
-    let strand_badge = if *reverse_strand { "Sequence (-)" } else { "Sequence (+)" };
-    let label_rect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.top() + 2.0), Vec2::new(left_panel_w - 12.0, 18.0));
-    let label_resp = ui.interact(label_rect, ui.id().with("seq_strand_toggle"), Sense::click());
+    let strand_badge = if *reverse_strand {
+        "Sequence (-)"
+    } else {
+        "Sequence (+)"
+    };
+    let label_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0, rect.top() + 2.0),
+        Vec2::new(left_panel_w - 12.0, 18.0),
+    );
+    let label_resp = ui.interact(
+        label_rect,
+        ui.id().with("seq_strand_toggle"),
+        Sense::click(),
+    );
     painter.text(
         Pos2::new(rect.left() + 10.0, rect.top() + 11.0),
         Align2::LEFT_CENTER,
@@ -396,7 +447,10 @@ pub fn draw_reference_sequence(
             if x1 < data_rect.left() || x0 > data_rect.right() {
                 continue;
             }
-            let r = Rect::from_min_max(Pos2::new(x0, base_top), Pos2::new(x1.max(x0 + 1.0), base_bot));
+            let r = Rect::from_min_max(
+                Pos2::new(x0, base_top),
+                Pos2::new(x1.max(x0 + 1.0), base_bot),
+            );
             data_painter.rect_filled(r, 0.0, palette.base_color(b));
             if px_per_bp >= 7.5 {
                 data_painter.text(
@@ -414,9 +468,11 @@ pub fn draw_reference_sequence(
             for frame in 0..3u64 {
                 let fy0 = rect.top() + seq_h + 2.0 + frame as f32 * aa_row_h;
                 let fy1 = fy0 + aa_row_h - 1.0;
-                let codons = translate_slice_frame(ref_seq, viewport.locus.start, frame, *reverse_strand);
+                let codons =
+                    translate_slice_frame(ref_seq, viewport.locus.start, frame, *reverse_strand);
                 for (idx, (codon_pos, aa)) in codons.into_iter().enumerate() {
-                    let (cx0, cx1) = viewport.interval_to_x(codon_pos, codon_pos + 2, data_rect.left(), data_w);
+                    let (cx0, cx1) =
+                        viewport.interval_to_x(codon_pos, codon_pos + 2, data_rect.left(), data_w);
                     if cx1 < data_rect.left() || cx0 > data_rect.right() {
                         continue;
                     }
@@ -456,11 +512,23 @@ pub fn draw_reference_sequence(
             *reverse_strand = !*reverse_strand;
             ui.close_menu();
         }
-        if ui.button("Copy Reference Sequence (Forward)").clicked() {
+        if ui
+            .add_enabled(
+                !ref_seq.is_empty(),
+                egui::Button::new("Copy Reference Sequence (Forward)"),
+            )
+            .clicked()
+        {
             copy_req = Some(false);
             ui.close_menu();
         }
-        if ui.button("Copy Reverse Complement").clicked() {
+        if ui
+            .add_enabled(
+                !ref_seq.is_empty(),
+                egui::Button::new("Copy Reverse Complement"),
+            )
+            .clicked()
+        {
             copy_req = Some(true);
             ui.close_menu();
         }
