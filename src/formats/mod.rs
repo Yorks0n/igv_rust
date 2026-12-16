@@ -44,6 +44,8 @@ pub enum TrackCache {
     Variant(VariantQueryResult),
     Annotation(Vec<AnnotationFeature>),
     Signal(Vec<SignalBin>),
+    Density { bins: Vec<SignalBin>, total: usize },
+    Message(String),
     Error(String),
 }
 
@@ -105,11 +107,21 @@ impl Track {
         }
         if lower.ends_with(".bb") || lower.ends_with(".bigbed") {
             let src = AnnotationSource::open_bigbed(path)?;
-            return Ok(Self::new_annotation(id, name, Some(path.to_path_buf()), src));
+            return Ok(Self::new_annotation(
+                id,
+                name,
+                Some(path.to_path_buf()),
+                src,
+            ));
         }
         if lower.ends_with(".bed") || lower.ends_with(".bed.gz") || lower.ends_with(".bed.bgz") {
             let src = AnnotationSource::open_bed(path)?;
-            return Ok(Self::new_annotation(id, name, Some(path.to_path_buf()), src));
+            return Ok(Self::new_annotation(
+                id,
+                name,
+                Some(path.to_path_buf()),
+                src,
+            ));
         }
         if lower.ends_with(".gff")
             || lower.ends_with(".gff3")
@@ -119,7 +131,12 @@ impl Track {
             || lower.ends_with(".gtf.gz")
         {
             let src = AnnotationSource::open_gff_or_gtf(path)?;
-            return Ok(Self::new_annotation(id, name, Some(path.to_path_buf()), src));
+            return Ok(Self::new_annotation(
+                id,
+                name,
+                Some(path.to_path_buf()),
+                src,
+            ));
         }
 
         Err(anyhow!(
@@ -150,7 +167,12 @@ impl Track {
         }
     }
 
-    pub fn new_variant(id: u64, name: String, path: Option<PathBuf>, source: VariantSource) -> Self {
+    pub fn new_variant(
+        id: u64,
+        name: String,
+        path: Option<PathBuf>,
+        source: VariantSource,
+    ) -> Self {
         Self {
             id,
             name,
@@ -210,24 +232,112 @@ impl Track {
         if !self.visible {
             return;
         }
-        let max_reads = 4_000;
-        self.cache = match &self.source {
-            TrackSource::Alignment(src) => match src.query(chrom, start, end, ref_seq, max_reads) {
-                Ok(res) => TrackCache::Alignment(res),
-                Err(e) => TrackCache::Error(e.to_string()),
-            },
-            TrackSource::Variant(src) => match src.query(chrom, start, end) {
-                Ok(res) => TrackCache::Variant(res),
-                Err(e) => TrackCache::Error(e.to_string()),
-            },
-            TrackSource::Annotation(src) => match src.query(chrom, start, end) {
-                Ok(res) => TrackCache::Annotation(res),
-                Err(e) => TrackCache::Error(e.to_string()),
-            },
-            TrackSource::Signal(src) => match src.query(chrom, start, end, 1000) {
-                Ok(res) => TrackCache::Signal(res),
-                Err(e) => TrackCache::Error(e.to_string()),
-            },
-        };
+        self.cache = self
+            .source
+            .load(chrom, start, end, ref_seq, self.alignment_opts.filter())
+            .unwrap_or_else(|e| TrackCache::Error(format!("{e:#}")));
+    }
+}
+
+impl TrackSource {
+    pub fn load(
+        &self,
+        chrom: &str,
+        start: u64,
+        end: u64,
+        ref_seq: &[u8],
+        filter: alignment::ReadFilter,
+    ) -> Result<TrackCache> {
+        Ok(match self {
+            Self::Alignment(_) if end.saturating_sub(start) >= 150_000 => {
+                TrackCache::Message("Zoom to 150 kb or less for reads and exact depth".into())
+            }
+            Self::Alignment(src) => {
+                TrackCache::Alignment(src.query_filtered(chrom, start, end, ref_seq, 4000, filter)?)
+            }
+            Self::Signal(src) => TrackCache::Signal(src.query(chrom, start, end, 1000)?),
+            Self::Annotation(src) => {
+                let mut detail = Vec::new();
+                let mut overview = Density::new(start, end);
+                src.visit(chrom, start, end, |f| {
+                    overview.add(f.start);
+                    if overview.total <= 5000 {
+                        detail.push(f.clone())
+                    }
+                })?;
+                if overview.total > 5000 {
+                    overview.finish()
+                } else {
+                    TrackCache::Annotation(detail)
+                }
+            }
+            Self::Variant(src) => {
+                let mut detail = Vec::new();
+                let mut overview = Density::new(start, end);
+                // Bound the number of genotype cells retained in cohort tracks.
+                let limit = (500_000 / src.samples().len().max(1)).clamp(1, 10000);
+                src.visit(chrom, start, end, |v| {
+                    overview.add(v.pos);
+                    if overview.total <= limit {
+                        detail.push(v)
+                    }
+                })?;
+                if overview.total > limit {
+                    overview.finish()
+                } else {
+                    TrackCache::Variant(VariantQueryResult {
+                        samples: src.samples().to_vec(),
+                        variants: detail,
+                    })
+                }
+            }
+        })
+    }
+}
+
+// Count each overlapping feature once, at its first visible base.
+struct Density {
+    start: u64,
+    end: u64,
+    step: u64,
+    counts: Vec<usize>,
+    total: usize,
+}
+
+impl Density {
+    fn new(start: u64, end: u64) -> Self {
+        let span = end.saturating_sub(start) + 1;
+        let step = span.div_ceil(1000);
+        Self {
+            start,
+            end,
+            step,
+            counts: vec![0; span.div_ceil(step) as usize],
+            total: 0,
+        }
+    }
+    fn add(&mut self, pos: u64) {
+        let idx = (pos.clamp(self.start, self.end) - self.start) / self.step;
+        self.counts[idx as usize] += 1;
+        self.total += 1;
+    }
+    fn finish(self) -> TrackCache {
+        let bins = self
+            .counts
+            .into_iter()
+            .enumerate()
+            .map(|(i, count)| {
+                let start = self.start + i as u64 * self.step;
+                SignalBin {
+                    start,
+                    end: start.saturating_add(self.step - 1).min(self.end),
+                    value: count as f32,
+                }
+            })
+            .collect();
+        TrackCache::Density {
+            bins,
+            total: self.total,
+        }
     }
 }

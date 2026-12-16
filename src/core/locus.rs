@@ -64,7 +64,7 @@ impl GenomicLocus {
     /// Parse strings such as:
     /// - `chr1:1,000-2,000`
     /// - `chr1:1000-2000`
-    /// - `chr1:1500` (centers a +/- 500bp window around 1500)
+    /// - `chr1:1500` (centers a +/- 250bp window around 1500)
     /// - `chr1` (whole chromosome if found in `chroms`)
     /// - `1000-2000` (keeps `current_chrom`)
     pub fn parse(input: &str, current_chrom: &str, chroms: &[ChromosomeInfo]) -> Option<Self> {
@@ -74,14 +74,26 @@ impl GenomicLocus {
         }
 
         let clean_num = |s: &str| -> Option<u64> {
-            let cleaned: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-            cleaned.parse::<u64>().ok()
+            let n = s.trim();
+            if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit() || c == b',') {
+                return None;
+            }
+            if n.contains(',') {
+                let mut parts = n.split(',');
+                if !(1..=3).contains(&parts.next()?.len()) || !parts.all(|p| p.len() == 3) {
+                    return None;
+                }
+            }
+            n.replace(',', "").parse().ok()
         };
 
         // Check `chrom:range`
         if let Some((chrom_part, range_part)) = trimmed.split_once(':') {
-            let chrom = resolve_chrom_name(chrom_part.trim(), chroms)
-                .unwrap_or_else(|| chrom_part.trim().to_string());
+            let chrom = if chroms.is_empty() && !chrom_part.trim().is_empty() {
+                chrom_part.trim().to_owned()
+            } else {
+                resolve_chrom_name(chrom_part.trim(), chroms)?
+            };
             let chrom_len = chroms
                 .iter()
                 .find(|c| c.name == chrom)

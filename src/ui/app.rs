@@ -152,11 +152,7 @@ impl IgvApp {
                 });
             let default_locus =
                 GenomicLocus::new(first_chr.name.clone(), 1, first_chr.length.min(10_000));
-            let initial_locus = cfg
-                .locus
-                .as_deref()
-                .and_then(|s| GenomicLocus::parse(s, &first_chr.name, &genome.chromosomes))
-                .unwrap_or(default_locus);
+            let initial_locus = default_locus;
             (genome, cytobands, loaded_tracks, initial_locus)
         } else {
             // Start with a clean empty workspace; Demo Dataset is available via File menu or `--demo`
@@ -228,6 +224,9 @@ impl IgvApp {
 
         setup_fonts(&cc.egui_ctx);
         apply_egui_theme(&cc.egui_ctx, app.theme);
+        if let Some(query) = cfg.locus.as_deref() {
+            app.navigate_by_query(query);
+        }
         app.refresh_data();
         app
     }
@@ -284,7 +283,7 @@ impl IgvApp {
             return;
         }
         // 2. Ranked fuzzy/partial gene name & ID lookup across all annotation tracks
-        let hits = self.search_gene_suggestions(trimmed, 1);
+        let hits = self.search_gene_suggestions(trimmed, 12);
         if let Some(best) = hits.into_iter().next() {
             let mut loc = best.locus;
             let span = loc.len();
@@ -594,7 +593,7 @@ impl IgvApp {
         }
         // Skip autocomplete only when input clearly looks like a coordinate (`chr1:1000-2000`),
         // while still allowing GFF3 prefixes like `gene:ENSG...` or `transcript:ENST...`!
-        if let Some((_, rhs)) = trimmed.split_once(':') {
+        if let Some((_, rhs)) = trimmed.split_once(':').filter(|_| GenomicLocus::parse(trimmed, &self.viewport.locus.chrom, &self.genome.chromosomes).is_some()) {
             let rhs_t = rhs.trim();
             if !rhs_t.is_empty()
                 && rhs_t
@@ -1050,7 +1049,7 @@ impl eframe::App for IgvApp {
                                                 self.navigate_to(GenomicLocus::new(
                                                     hit.locus.chrom,
                                                     hit.locus.start.saturating_sub(pad).max(1),
-                                                    hit.locus.end + pad,
+                                                    hit.locus.end.saturating_add(pad),
                                                 ));
                                                 self.status_message = format!(
                                                     "Jumped to {} [{}]",
@@ -1438,6 +1437,7 @@ impl eframe::App for IgvApp {
                                     hover_x,
                                     idx,
                                 );
+                                self.needs_refresh |= inter.filter_changed;
                                 if let Some(item) = inter.inspected {
                                     self.inspected = Some(item);
                                     self.show_inspector = true;

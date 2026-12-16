@@ -23,6 +23,7 @@ pub struct TrackInteraction {
     pub pan_delta_bp: i64,
     pub zoom_event: Option<(f64, f64)>, // (factor, anchor_frac)
     pub drag_finished: bool,
+    pub filter_changed: bool,
 }
 
 /// Draw one track row (left header + right interactive 2D data canvas + bottom resize handle).
@@ -217,7 +218,7 @@ pub fn draw_track(
                 &mut out,
             );
         }
-        TrackCache::Signal(bins) => {
+        TrackCache::Signal(bins) | TrackCache::Density{bins,..} => {
             render_signal_canvas(
                 &data_painter,
                 data_rect,
@@ -229,11 +230,11 @@ pub fn draw_track(
                 &mut out,
             );
         }
-        TrackCache::Empty => {
+        TrackCache::Empty | TrackCache::Message(_) => {
             data_painter.text(
                 data_rect.center(),
                 Align2::CENTER_CENTER,
-                "No data loaded in region",
+                match &track.cache { TrackCache::Message(m)=>m.as_str(), _=>"No data loaded in region" },
                 FontId::proportional(10.5),
                 palette.text_muted,
             );
@@ -272,9 +273,12 @@ pub fn draw_track(
     draw_track_header(ui, header_rect, track, palette, &mut out);
 
     // Context menu on data canvas too
+    let filter = track.alignment_opts.filter();
     data_resp.context_menu(|ui| {
         draw_track_context_menu(ui, track, &mut out);
     });
+
+    out.filter_changed = filter != track.alignment_opts.filter();
 
     // Bottom resize grip
     let grip_rect = Rect::from_min_max(
@@ -344,11 +348,12 @@ fn draw_track_header(
     // Subtitle metadata (read count / color mode / variant count)
     let subtitle = match &track.cache {
         TrackCache::Alignment(res) => format!(
-            "{} reads{} | {:?}",
-            res.reads.len(),
-            if res.downsampled { "+" } else { "" },
-            track.alignment_opts.display_mode
+            "{} / {} reads{}",
+            res.reads.len(), res.eligible,
+            if res.downsampled { " (sampled)" } else if res.eligible<res.total_in_region { " (filtered)" } else { "" },
         ),
+        TrackCache::Density{total,..}=>format!("{total} · density (zoom for detail)"),
+        TrackCache::Message(_)=>"Overview".into(),
         TrackCache::Variant(res) => format!("{} variants", res.variants.len()),
         TrackCache::Annotation(feats) => format!("{} features", feats.len()),
         TrackCache::Signal(bins) => format!("{} bins | {:?}", bins.len(), track.signal_opts.style),

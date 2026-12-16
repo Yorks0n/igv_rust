@@ -108,10 +108,7 @@ pub enum AnnotationSource {
         search_entries: Vec<SearchEntry>,
     },
     /// BigBed binary indexed file (`.bb` / `.bigBed`) via `bigtools`
-    BigBed {
-        path: PathBuf,
-        chroms: Vec<String>,
-    },
+    BigBed { path: PathBuf, chroms: Vec<String> },
 }
 
 impl AnnotationSource {
@@ -195,7 +192,8 @@ impl AnnotationSource {
     pub fn open_bed(path: &Path) -> Result<Self> {
         let lower = path.to_string_lossy().to_ascii_lowercase();
         let is_gz = lower.ends_with(".gz") || lower.ends_with(".bgz");
-        let f = File::open(path).with_context(|| format!("Failed opening BED {}", path.display()))?;
+        let f =
+            File::open(path).with_context(|| format!("Failed opening BED {}", path.display()))?;
         let reader: Box<dyn BufRead> = if is_gz {
             Box::new(BufReader::new(MultiGzDecoder::new(f)))
         } else {
@@ -238,8 +236,8 @@ impl AnnotationSource {
         let lower = path.to_string_lossy().to_ascii_lowercase();
         let is_gz = lower.ends_with(".gz") || lower.ends_with(".bgz");
         let is_gtf = lower.contains(".gtf");
-        let f =
-            File::open(path).with_context(|| format!("Failed opening GFF/GTF {}", path.display()))?;
+        let f = File::open(path)
+            .with_context(|| format!("Failed opening GFF/GTF {}", path.display()))?;
         let reader: Box<dyn BufRead> = if is_gz {
             Box::new(BufReader::new(MultiGzDecoder::new(f)))
         } else {
@@ -387,23 +385,24 @@ impl AnnotationSource {
                         .or_else(|| attr_get("Name"))
                         .or_else(|| gene_names.get(pid).cloned())
                         .unwrap_or_else(|| pid.to_string());
-                    let entry = transcripts
-                        .entry(pid.to_string())
-                        .or_insert_with(|| AnnotationFeature {
-                            id: pid.to_string(),
-                            name,
-                            chrom: chrom.clone(),
-                            start,
-                            end,
-                            strand,
-                            score,
-                            feature_type: "transcript".to_string(),
-                            thick_start: None,
-                            thick_end: None,
-                            rgb: None,
-                            subfeatures: Vec::new(),
-                            attributes: attrs.clone(),
-                        });
+                    let entry =
+                        transcripts
+                            .entry(pid.to_string())
+                            .or_insert_with(|| AnnotationFeature {
+                                id: pid.to_string(),
+                                name,
+                                chrom: chrom.clone(),
+                                start,
+                                end,
+                                strand,
+                                score,
+                                feature_type: "transcript".to_string(),
+                                thick_start: None,
+                                thick_end: None,
+                                rgb: None,
+                                subfeatures: Vec::new(),
+                                attributes: attrs.clone(),
+                            });
                     entry.start = entry.start.min(start);
                     entry.end = entry.end.max(end);
                     entry.subfeatures.push(SubFeature {
@@ -445,7 +444,10 @@ impl AnnotationSource {
     }
 
     pub fn lookup_name(&self, query: &str) -> Option<GenomicLocus> {
-        self.search_names(query, 1).into_iter().next().map(|h| h.locus)
+        self.search_names(query, 1)
+            .into_iter()
+            .next()
+            .map(|h| h.locus)
     }
 
     /// Ranked fuzzy/partial search across gene IDs, transcript IDs, names, locus tags, and aliases.
@@ -520,26 +522,31 @@ impl AnnotationSource {
     }
 
     pub fn query(&self, chrom: &str, start: u64, end: u64) -> Result<Vec<AnnotationFeature>> {
+        let mut hits = Vec::new();
+        self.visit(chrom, start, end, |f| hits.push(f.clone()))?;
+        Ok(hits)
+    }
+
+    pub(super) fn visit(
+        &self,
+        chrom: &str,
+        start: u64,
+        end: u64,
+        mut emit: impl FnMut(&AnnotationFeature),
+    ) -> Result<()> {
         let target_canon = canonical_chrom(chrom);
         match self {
             Self::IndexedMemory { by_chrom, .. } => {
-                let Some(list) = by_chrom.get(&target_canon) else {
-                    return Ok(Vec::new());
-                };
-                // Filter overlapping features
-                let mut out = Vec::new();
-                for f in list {
-                    if f.start > end {
-                        break;
-                    }
-                    if f.end >= start {
-                        out.push(f.clone());
-                        if out.len() >= 5_000 {
+                if let Some(list) = by_chrom.get(&target_canon) {
+                    for f in list {
+                        if f.start > end {
                             break;
+                        }
+                        if f.end >= start {
+                            emit(f);
                         }
                     }
                 }
-                Ok(out)
             }
             Self::BigBed { path, chroms } => {
                 let target_chr = chroms
@@ -551,31 +558,30 @@ impl AnnotationSource {
                     .map_err(|e| anyhow::anyhow!("Failed opening BigBed: {}", e))?;
                 let s0 = start.saturating_sub(1) as u32;
                 let e0 = end as u32;
-                let mut out = Vec::new();
-                if let Ok(iter) = bb.get_interval(&target_chr, s0, e0) {
-                    for (idx, item_res) in iter.enumerate() {
-                        if let Ok(item) = item_res {
-                            let bed_line = format!(
-                                "{}\t{}\t{}\t{}",
-                                target_chr, item.start, item.end, item.rest
-                            );
-                            if let Some(feat) = parse_bed_line(&bed_line, idx) {
-                                out.push(feat);
-                            }
-                            if out.len() >= 5_000 {
-                                break;
-                            }
-                        }
+                let iter = bb
+                    .get_interval(&target_chr, s0, e0)
+                    .map_err(|e| anyhow::anyhow!("BigBed query failed: {}", e))?;
+                for (idx, item) in iter.enumerate() {
+                    let item = item.map_err(|e| anyhow::anyhow!("BigBed record: {}", e))?;
+                    let line = format!(
+                        "{}\\t{}\\t{}\\t{}",
+                        target_chr, item.start, item.end, item.rest
+                    );
+                    if let Some(feat) = parse_bed_line(&line, idx) {
+                        emit(&feat);
                     }
                 }
-                Ok(out)
             }
         }
+        Ok(())
     }
 }
 
 fn parse_bed_line(line: &str, line_idx: usize) -> Option<AnnotationFeature> {
-    let cols: Vec<&str> = line.split(&['\t', ' '][..]).filter(|s| !s.is_empty()).collect();
+    let cols: Vec<&str> = line
+        .split(&['\t', ' '][..])
+        .filter(|s| !s.is_empty())
+        .collect();
     if cols.len() < 3 {
         return None;
     }
@@ -597,7 +603,10 @@ fn parse_bed_line(line: &str, line_idx: usize) -> Option<AnnotationFeature> {
         Some("-") => Strand::Minus,
         _ => Strand::Unknown,
     };
-    let thick_start = cols.get(6).and_then(|s| s.parse::<u64>().ok()).map(|v| v + 1);
+    let thick_start = cols
+        .get(6)
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|v| v + 1);
     let thick_end = cols.get(7).and_then(|s| s.parse::<u64>().ok());
     let rgb = cols.get(8).and_then(|s| {
         let parts: Vec<u8> = s.split(',').filter_map(|p| p.parse::<u8>().ok()).collect();
@@ -658,18 +667,12 @@ fn parse_gff_attributes(raw: &str, is_gtf: bool) -> Vec<(String, String)> {
         }
         if is_gtf {
             if let Some((k, v)) = trimmed.split_once(' ') {
-                out.push((
-                    k.trim().to_string(),
-                    v.trim().trim_matches('"').to_string(),
-                ));
+                out.push((k.trim().to_string(), v.trim().trim_matches('"').to_string()));
             }
         } else if let Some((k, v)) = trimmed.split_once('=') {
             out.push((k.trim().to_string(), v.trim().to_string()));
         } else if let Some((k, v)) = trimmed.split_once(' ') {
-            out.push((
-                k.trim().to_string(),
-                v.trim().trim_matches('"').to_string(),
-            ));
+            out.push((k.trim().to_string(), v.trim().trim_matches('"').to_string()));
         }
     }
     out

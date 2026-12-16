@@ -336,7 +336,8 @@ pub fn draw_inspector_panel(
                     );
                     kv_row(ui, "FILTER", &variant.filter);
                     if let Some(af) = variant.allele_freq {
-                        kv_row(ui, "Allele Freq", &format!("{:.1}%", af * 100.0));
+                        let label=if variant.info.iter().any(|(k,v)|k=="AF" && v.split(',').next().is_some_and(|x|x.parse::<f32>().is_ok())) {"ALT1 AF (INFO)"} else {"ALT1 AF (GT)"};
+                        kv_row(ui, label, &format!("{:.1}%", af * 100.0));
                     }
                 });
 

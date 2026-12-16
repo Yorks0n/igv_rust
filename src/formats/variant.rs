@@ -6,7 +6,7 @@ use noodles::csi::{self, BinningIndex};
 use noodles::tabix;
 use noodles::vcf;
 use noodles::vcf::variant::Record as VcfRecordTrait;
-use noodles::vcf::variant::record::{AlternateBases, Filters, Ids, ReferenceBases};
+use noodles::vcf::variant::io::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -146,55 +146,63 @@ impl VariantSource {
     }
 
     pub fn query(&self, chrom: &str, start: u64, end: u64) -> Result<VariantQueryResult> {
-        let target_canon = canonical_chrom(chrom);
+        let mut variants = Vec::new();
+        self.visit(chrom, start, end, |v| variants.push(v))?;
+        Ok(VariantQueryResult {
+            samples: self.samples().to_vec(),
+            variants,
+        })
+    }
+
+    pub(super) fn visit(
+        &self,
+        chrom: &str,
+        start: u64,
+        end: u64,
+        mut emit: impl FnMut(VariantRecord),
+    ) -> Result<()> {
+        let target = canonical_chrom(chrom);
         match self {
-            Self::InMemory { samples, variants } => {
-                let hits = variants
-                    .iter()
-                    .filter(|v| {
-                        canonical_chrom(&v.chrom) == target_canon
-                            && v.end >= start
-                            && v.pos <= end
-                    })
-                    .cloned()
-                    .collect();
-                Ok(VariantQueryResult {
-                    samples: samples.clone(),
-                    variants: hits,
-                })
+            Self::InMemory { variants, .. } => {
+                for v in variants {
+                    if v.end >= start && v.pos <= end && canonical_chrom(&v.chrom) == target {
+                        emit(v.clone());
+                    }
+                }
             }
             Self::Vcf {
                 path,
-                tbi_path,
+                tbi_path: Some(idx),
                 samples,
-                is_gz,
+                ..
             } => {
-                if let Some(tbi_p) = tbi_path {
-                    if let Ok(hits) = query_vcf_tabix(path, tbi_p, chrom, start, end, samples) {
-                        return Ok(VariantQueryResult {
-                            samples: samples.clone(),
-                            variants: hits,
-                        });
-                    }
-                }
-                let hits = scan_vcf_lines(path, *is_gz, &target_canon, start, end, samples)?;
-                Ok(VariantQueryResult {
-                    samples: samples.clone(),
-                    variants: hits,
-                })
+                query_vcf_tabix(path, idx, chrom, start, end, samples, &mut emit)?;
+            }
+            Self::Vcf {
+                path,
+                is_gz,
+                samples,
+                ..
+            } => {
+                scan_vcf_lines(path, *is_gz, &target, start, end, samples, &mut emit)?;
             }
             Self::Bcf {
                 path,
                 csi_path,
                 samples,
             } => {
-                let hits = query_bcf(path, csi_path.as_deref(), chrom, start, end, samples)?;
-                Ok(VariantQueryResult {
-                    samples: samples.clone(),
-                    variants: hits,
-                })
+                query_bcf(
+                    path,
+                    csi_path.as_deref(),
+                    chrom,
+                    start,
+                    end,
+                    samples,
+                    &mut emit,
+                )?;
             }
         }
+        Ok(())
     }
 }
 
@@ -235,8 +243,10 @@ fn query_vcf_tabix(
     start: u64,
     end: u64,
     samples: &[String],
-) -> Result<Vec<VariantRecord>> {
-    let index = tabix::fs::read(tbi_path)?;
+    emit: &mut impl FnMut(VariantRecord),
+) -> Result<()> {
+    let index = tabix::fs::read(tbi_path)
+        .with_context(|| format!("Cannot read TBI index {}", tbi_path.display()))?;
     // Resolve chrom against tabix header names
     let target = resolve_tabix_chrom(chrom, &index);
     let mut reader = vcf::io::indexed_reader::Builder::default()
@@ -246,16 +256,10 @@ fn query_vcf_tabix(
     let p_start = Position::try_from(start.max(1) as usize)?;
     let p_end = Position::try_from(end.max(start).max(1) as usize)?;
     let region = Region::new(target.as_str(), p_start..=p_end);
-    let mut out = Vec::new();
-    if let Ok(query) = reader.query(&header, &region) {
-        for rec_res in query {
-            let rec = rec_res?;
-            if let Some(vr) = convert_noodles_variant(&rec, &header, samples) {
-                out.push(vr);
-            }
-        }
+    for rec in reader.query(&header, &region)? {
+        emit(convert_noodles_variant(&rec?, &header, samples)?);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn resolve_tabix_chrom(query: &str, index: &tabix::Index) -> String {
@@ -278,14 +282,14 @@ fn scan_vcf_lines(
     start: u64,
     end: u64,
     samples: &[String],
-) -> Result<Vec<VariantRecord>> {
+    emit: &mut impl FnMut(VariantRecord),
+) -> Result<()> {
     let f = File::open(path)?;
     let reader: Box<dyn BufRead> = if is_gz {
         Box::new(BufReader::new(MultiGzDecoder::new(f)))
     } else {
         Box::new(BufReader::new(f))
     };
-    let mut out = Vec::new();
     for line in reader.lines() {
         let line = line?;
         if line.starts_with('#') || line.trim().is_empty() {
@@ -299,14 +303,11 @@ fn scan_vcf_lines(
         }
         if let Some(vr) = parse_vcf_line(&line, samples) {
             if vr.end >= start && vr.pos <= end {
-                out.push(vr);
-                if out.len() >= 10_000 {
-                    break;
-                }
+                emit(vr);
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn query_bcf(
@@ -316,166 +317,59 @@ fn query_bcf(
     start: u64,
     end: u64,
     samples: &[String],
-) -> Result<Vec<VariantRecord>> {
+    emit: &mut impl FnMut(VariantRecord),
+) -> Result<()> {
     let target_canon = canonical_chrom(chrom);
-    let mut out = Vec::new();
-
     if let Some(csi_p) = csi_path {
-        if let Ok(index) = csi::fs::read(csi_p) {
-            let mut reader = bcf::io::indexed_reader::Builder::default()
-                .set_index(index)
-                .build_from_path(path)?;
-            let header = reader.read_header()?;
-            let target = header
-                .contigs()
-                .keys()
-                .find(|k| *k == chrom || canonical_chrom(k) == target_canon)
-                .cloned()
-                .unwrap_or_else(|| chrom.to_string());
-            let p_start = Position::try_from(start.max(1) as usize)?;
-            let p_end = Position::try_from(end.max(start).max(1) as usize)?;
-            let region = Region::new(target.as_str(), p_start..=p_end);
-            if let Ok(query) = reader.query(&header, &region) {
-                for rec_res in query {
-                    if let Ok(rec) = rec_res {
-                        if let Some(vr) = convert_noodles_variant(&rec, &header, samples) {
-                            out.push(vr);
-                        }
-                    }
-                }
-                return Ok(out);
-            }
+        let index = csi::fs::read(csi_p)
+            .with_context(|| format!("Cannot read CSI index {}", csi_p.display()))?;
+        let mut reader = bcf::io::indexed_reader::Builder::default()
+            .set_index(index)
+            .build_from_path(path)?;
+        let header = reader.read_header()?;
+        let target = header
+            .contigs()
+            .keys()
+            .find(|k| *k == chrom || canonical_chrom(k) == target_canon)
+            .map(String::as_str)
+            .unwrap_or(chrom);
+        let region = Region::new(
+            target,
+            Position::try_from(start as usize)?..=Position::try_from(end as usize)?,
+        );
+        for rec in reader.query(&header, &region)? {
+            emit(convert_noodles_variant(&rec?, &header, samples)?);
         }
+        return Ok(());
     }
-
     let mut reader = bcf::io::reader::Builder::default().build_from_path(path)?;
     let header = reader.read_header()?;
-    for rec_res in reader.records() {
-        let rec = rec_res?;
-        if let Some(vr) = convert_noodles_variant(&rec, &header, samples) {
-            if canonical_chrom(&vr.chrom) == target_canon && vr.end >= start && vr.pos <= end {
-                out.push(vr);
-                if out.len() >= 10_000 {
-                    break;
-                }
-            }
+    for rec in reader.records() {
+        let vr = convert_noodles_variant(&rec?, &header, samples)?;
+        if canonical_chrom(&vr.chrom) == target_canon && vr.end >= start && vr.pos <= end {
+            emit(vr);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
+// Use the same field parser for all sources, including INFO flags, arrays and phased GT.
 fn convert_noodles_variant<R: VcfRecordTrait>(
     rec: &R,
     header: &vcf::Header,
     samples: &[String],
-) -> Option<VariantRecord> {
-    let chrom = rec.reference_sequence_name(header).ok()?.to_string();
-    let pos = rec.variant_start()?.ok()?.get() as u64;
-    let ref_bytes: Vec<u8> = rec
-        .reference_bases()
-        .iter()
-        .filter_map(|b| b.ok())
-        .collect();
-    let ref_allele = String::from_utf8_lossy(&ref_bytes).into_owned();
-    let alt_alleles: Vec<String> = rec
-        .alternate_bases()
-        .iter()
-        .filter_map(|a| a.ok().map(|s| s.to_string()))
-        .collect();
-    let id = rec
-        .ids()
-        .iter()
-        .next()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| ".".to_string());
-    let qual = rec.quality_score().and_then(|r| r.ok());
-    let filter_names: Vec<String> = rec
-        .filters()
-        .iter(header)
-        .filter_map(|f| f.ok().map(|s| s.to_string()))
-        .collect();
-    let filter = if filter_names.is_empty() {
-        "PASS".to_string()
-    } else {
-        filter_names.join(";")
-    };
-    let end = pos + ref_allele.len().saturating_sub(1) as u64;
-    let variant_type = VariantRecord::classify(&ref_allele, &alt_alleles);
-
-    // Extract per-sample genotypes via noodles Samples trait
-    use noodles::vcf::variant::record::samples::Sample;
-    use noodles::vcf::variant::record::samples::keys::key;
-    use noodles::vcf::variant::record::samples::series::Value as SampleVal;
-    use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
-
-    let mut genotypes = Vec::new();
-    if let Ok(rec_samples) = rec.samples() {
-        for (si, sample) in rec_samples.iter().enumerate() {
-            let sample_name = samples
-                .get(si)
-                .cloned()
-                .unwrap_or_else(|| format!("Sample{}", si + 1));
-
-            let gt_str = match Sample::get(&*sample, header, key::GENOTYPE) {
-                Some(Ok(Some(SampleVal::Genotype(gt)))) => {
-                    let mut s = String::new();
-                    for (ai, allele_res) in gt.iter().enumerate() {
-                        if let Ok((pos_opt, phasing)) = allele_res {
-                            if ai > 0 {
-                                s.push(if phasing == Phasing::Phased { '|' } else { '/' });
-                            }
-                            match pos_opt {
-                                Some(idx) => s.push_str(&idx.to_string()),
-                                None => s.push('.'),
-                            }
-                        }
-                    }
-                    if s.is_empty() { "./.".to_string() } else { s }
-                }
-                _ => "./.".to_string(),
-            };
-
-            let dp = match Sample::get(&*sample, header, key::READ_DEPTH) {
-                Some(Ok(Some(SampleVal::Integer(v)))) if v >= 0 => Some(v as u32),
-                _ => None,
-            };
-            let gq = match Sample::get(&*sample, header, key::CONDITIONAL_GENOTYPE_QUALITY) {
-                Some(Ok(Some(SampleVal::Integer(v)))) if v >= 0 => Some(v as u32),
-                _ => None,
-            };
-            let call = classify_gt(&gt_str);
-
-            genotypes.push(SampleGenotype {
-                sample: sample_name,
-                gt_str,
-                call,
-                dp,
-                gq,
-                ad: None,
-            });
-        }
-    }
-
-    let allele_freq = compute_af_from_gts(&genotypes);
-
-    Some(VariantRecord {
-        chrom,
-        pos,
-        end,
-        id,
-        ref_allele,
-        alt_alleles,
-        qual,
-        filter,
-        info: Vec::new(),
-        genotypes,
-        variant_type,
-        allele_freq,
-    })
+) -> Result<VariantRecord> {
+    let mut writer = vcf::io::Writer::new(Vec::new());
+    writer.write_variant_record(header, rec)?;
+    parse_vcf_line(std::str::from_utf8(writer.get_ref())?, samples)
+        .context("Invalid variant record")
 }
 
 pub fn parse_vcf_line(line: &str, samples: &[String]) -> Option<VariantRecord> {
-    let cols: Vec<&str> = line.trim_end_matches(&['\r', '\n'][..]).split('\t').collect();
+    let cols: Vec<&str> = line
+        .trim_end_matches(&['\r', '\n'][..])
+        .split('\t')
+        .collect();
     if cols.len() < 8 {
         return None;
     }
@@ -540,9 +434,7 @@ pub fn parse_vcf_line(line: &str, samples: &[String]) -> Option<VariantRecord> {
             let gq = gq_idx
                 .and_then(|idx| parts.get(idx))
                 .and_then(|v| v.parse::<u32>().ok());
-            let ad = ad_idx
-                .and_then(|idx| parts.get(idx))
-                .map(|v| v.to_string());
+            let ad = ad_idx.and_then(|idx| parts.get(idx)).map(|v| v.to_string());
             genotypes.push(SampleGenotype {
                 sample: sample_name,
                 gt_str,
@@ -575,17 +467,19 @@ pub fn parse_vcf_line(line: &str, samples: &[String]) -> Option<VariantRecord> {
 }
 
 pub fn classify_gt(gt: &str) -> GenotypeCall {
-    let alleles: Vec<&str> = gt.split(&['/', '|'][..]).collect();
-    if alleles.is_empty() || alleles.iter().all(|&a| a == ".") {
-        return GenotypeCall::NoCall;
+    let mut first = None;
+    let mut different = false;
+    for a in gt.split(['/', '|']) {
+        let Ok(index) = a.parse::<u32>() else {
+            return GenotypeCall::NoCall;
+        };
+        different |= *first.get_or_insert(index) != index;
     }
-    let has_ref = alleles.contains(&"0");
-    let has_alt = alleles.iter().any(|&a| a != "0" && a != ".");
-    match (has_ref, has_alt) {
-        (true, false) => GenotypeCall::HomRef,
-        (true, true) => GenotypeCall::Het,
-        (false, true) => GenotypeCall::HomAlt,
-        (false, false) => GenotypeCall::NoCall,
+    match first {
+        None => GenotypeCall::NoCall,
+        Some(_) if different => GenotypeCall::Het,
+        Some(0) => GenotypeCall::HomRef,
+        Some(_) => GenotypeCall::HomAlt,
     }
 }
 
@@ -598,7 +492,7 @@ fn compute_af_from_gts(gts: &[SampleGenotype]) -> Option<f32> {
                 continue;
             }
             total_alleles += 1;
-            if a != "0" {
+            if a == "1" {
                 alt_alleles += 1;
             }
         }

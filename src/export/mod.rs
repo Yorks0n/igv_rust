@@ -225,7 +225,11 @@ pub fn render_viewport_svg(
             r#"<text x="10" y="{:.1}" font-size="9" fill="{}">{}</text>"#,
             y + 29.0,
             muted_hex,
-            track.kind.badge()
+            match &track.cache {
+                TrackCache::Density{total,..}=>format!("{} · {} records (density)",track.kind.badge(),total),
+                TrackCache::Alignment(r) if r.downsampled=>format!("{} / {} reads (sampled)",r.reads.len(),r.eligible),
+                _=>track.kind.badge().to_owned(),
+            }
         );
 
         // Data canvas box
@@ -266,7 +270,7 @@ pub fn render_viewport_svg(
                     th,
                 );
             }
-            TrackCache::Signal(bins) => {
+            TrackCache::Signal(bins) | TrackCache::Density{bins,..} => {
                 svg_render_signal(
                     &mut svg,
                     bins,
@@ -280,7 +284,7 @@ pub fn render_viewport_svg(
                 );
             }
             TrackCache::Empty => {}
-            TrackCache::Error(e) => {
+            TrackCache::Error(e) | TrackCache::Message(e) => {
                 let _ = writeln!(
                     svg,
                     r##"<text x="{:.1}" y="{:.1}" font-size="10" fill="#dc2626">Error: {}</text>"##,

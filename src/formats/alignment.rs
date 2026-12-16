@@ -1,12 +1,12 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use noodles::bam;
 use noodles::core::{Position, Region};
 use noodles::cram;
 use noodles::fasta;
 use noodles::sam;
+use noodles::sam::alignment::Record as SamRecordTrait;
 use noodles::sam::alignment::record::cigar::op::Kind as NoodlesCigarKind;
 use noodles::sam::alignment::record::data::field::Value as NoodlesTagValue;
-use noodles::sam::alignment::Record as SamRecordTrait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -405,6 +405,7 @@ pub struct AlignmentQueryResult {
     pub junctions: Vec<SpliceJunction>,
     pub downsampled: bool,
     pub total_in_region: usize,
+    pub eligible: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +503,35 @@ pub struct PackedGroup {
     pub rows: Vec<Vec<PackedItem>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct ReadFilter {
+    duplicates: bool,
+    secondary: bool,
+    supplementary: bool,
+    mapq: u8,
+}
+
+impl AlignmentDisplayOptions {
+    pub fn filter(&self) -> ReadFilter {
+        ReadFilter {
+            duplicates: self.hide_duplicates,
+            secondary: self.hide_secondary,
+            supplementary: self.hide_supplementary,
+            mapq: self.min_mapq,
+        }
+    }
+}
+
+impl ReadFilter {
+    fn accepts(self, r: &AlignedRead) -> bool {
+        !r.is_unmapped()
+            && r.mapq >= self.mapq
+            && !(self.duplicates && r.is_duplicate())
+            && !(self.secondary && r.is_secondary())
+            && !(self.supplementary && r.is_supplementary())
+    }
+}
+
 /// Filter, sort, group, and pack reads into non-overlapping horizontal rows.
 pub fn pack_alignments(
     reads: &[AlignedRead],
@@ -511,24 +541,7 @@ pub fn pack_alignments(
     let mut filtered_indices: Vec<usize> = reads
         .iter()
         .enumerate()
-        .filter(|(_, r)| {
-            if r.is_unmapped() {
-                return false;
-            }
-            if opts.hide_duplicates && r.is_duplicate() {
-                return false;
-            }
-            if opts.hide_secondary && r.is_secondary() {
-                return false;
-            }
-            if opts.hide_supplementary && r.is_supplementary() {
-                return false;
-            }
-            if r.mapq < opts.min_mapq {
-                return false;
-            }
-            true
-        })
+        .filter(|(_, r)| opts.filter().accepts(r))
         .map(|(i, _)| i)
         .collect();
 
@@ -687,26 +700,49 @@ pub fn compute_pileup_and_junctions(
     region_end: u64,
     ref_seq: &[u8],
 ) -> (Vec<PileupBase>, Vec<SpliceJunction>) {
-    let span = (region_end.saturating_sub(region_start) + 1) as usize;
-    // Cap exact per-base pileup at 100kb; for wider views, downsample or bin
-    let mut coverage = if span <= 150_000 {
-        let mut cov = vec![PileupBase::default(); span];
-        for (i, b) in cov.iter_mut().enumerate() {
-            if i < ref_seq.len() {
-                b.ref_base = ref_seq[i].to_ascii_uppercase();
-            }
-        }
-        cov
-    } else {
-        Vec::new()
-    };
-
-    let mut junc_map: BTreeMap<(u64, u64), (u32, u32, u32)> = BTreeMap::new();
-
+    let mut pile = Pileup::new(region_start, region_end, ref_seq);
     for r in reads {
-        if r.is_unmapped() || r.is_secondary() {
-            continue;
+        if !r.is_unmapped() && !r.is_secondary() {
+            pile.add(r);
         }
+    }
+    pile.finish()
+}
+
+#[derive(Default)]
+struct Pileup {
+    start: u64,
+    coverage: Vec<PileupBase>,
+    junctions: BTreeMap<(u64, u64), (u32, u32, u32)>,
+}
+
+impl Pileup {
+    fn new(region_start: u64, region_end: u64, ref_seq: &[u8]) -> Self {
+        let span = region_end.saturating_sub(region_start) + 1;
+        let coverage = if span <= 150_000 {
+            let mut cov = vec![PileupBase::default(); span as usize];
+            for (i, b) in cov.iter_mut().enumerate() {
+                if i < ref_seq.len() {
+                    b.ref_base = ref_seq[i].to_ascii_uppercase();
+                }
+            }
+            cov
+        } else {
+            Vec::new()
+        };
+
+        Self {
+            start: region_start,
+            coverage,
+            ..Default::default()
+        }
+    }
+
+    fn add(&mut self, r: &AlignedRead) {
+        let region_start = self.start;
+        let coverage = &mut self.coverage;
+        let region_end = region_start + coverage.len() as u64 - 1;
+        let junc_map = &mut self.junctions;
         for &(js, je) in &r.splices {
             let entry = junc_map.entry((js, je)).or_insert((0, 0, 0));
             entry.0 += 1;
@@ -718,7 +754,7 @@ pub fn compute_pileup_and_junctions(
         }
 
         if coverage.is_empty() {
-            continue;
+            return;
         }
         let mut rpos = r.start;
         let mut qpos = 0usize;
@@ -782,18 +818,23 @@ pub fn compute_pileup_and_junctions(
         }
     }
 
-    let junctions = junc_map
-        .into_iter()
-        .map(|((start, end), (count, plus_count, minus_count))| SpliceJunction {
-            start,
-            end,
-            count,
-            plus_count,
-            minus_count,
-        })
-        .collect();
+    fn finish(self) -> (Vec<PileupBase>, Vec<SpliceJunction>) {
+        let junctions = self
+            .junctions
+            .into_iter()
+            .map(
+                |((start, end), (count, plus_count, minus_count))| SpliceJunction {
+                    start,
+                    end,
+                    count,
+                    plus_count,
+                    minus_count,
+                },
+            )
+            .collect();
 
-    (coverage, junctions)
+        (self.coverage, junctions)
+    }
 }
 
 /// Alignment data source backing an alignment track.
@@ -889,26 +930,65 @@ impl AlignmentSource {
         ref_seq: &[u8],
         max_reads: usize,
     ) -> Result<AlignmentQueryResult> {
-        let mut reads = Vec::new();
-        let mut downsampled = false;
-        let mut total_in_region = 0usize;
+        self.query_filtered(
+            chrom,
+            start,
+            end,
+            ref_seq,
+            max_reads,
+            AlignmentDisplayOptions::default().filter(),
+        )
+    }
 
+    pub fn query_filtered(
+        &self,
+        chrom: &str,
+        start: u64,
+        end: u64,
+        ref_seq: &[u8],
+        max_reads: usize,
+        filter: ReadFilter,
+    ) -> Result<AlignmentQueryResult> {
+        let mut pile = Pileup::new(start, end, ref_seq);
+        let mut reads = Vec::new();
+        let mut total_in_region = 0;
+        let mut eligible = 0usize;
+        let target = canonical_chrom(chrom);
+        // Reservoir sampling only affects glyphs. Count every passing read before eviction.
+        let mut rng = 0x19d3_5e71_09bc_71f1u64;
+        let mut accept = |mut read: AlignedRead| {
+            if read.start > end || read.end < start || canonical_chrom(&read.chrom) != target {
+                return;
+            }
+            total_in_region += 1;
+            if !filter.accepts(&read) {
+                return;
+            }
+            eligible += 1;
+            read.compute_derived(start, ref_seq);
+            pile.add(&read);
+            if reads.len() < max_reads {
+                reads.push(read);
+            } else {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let i = (rng % eligible as u64) as usize;
+                if i < max_reads {
+                    reads[i] = read;
+                }
+            }
+        };
+        let region = |name: &str| -> Result<Region> {
+            let s = Position::try_from(start.max(1) as usize)?;
+            let e = Position::try_from(end.max(start).max(1) as usize)?;
+            Ok(Region::new(name, s..=e))
+        };
         match self {
-            Self::InMemory { reads: all } => {
-                let target_canon = canonical_chrom(chrom);
-                for r in all {
-                    if canonical_chrom(&r.chrom) == target_canon
-                        && r.end >= start
-                        && r.start <= end
-                    {
-                        total_in_region += 1;
-                        if reads.len() < max_reads {
-                            let mut cloned = r.clone();
-                            cloned.compute_derived(start, ref_seq);
-                            reads.push(cloned);
-                        } else {
-                            downsampled = true;
-                        }
+            Self::InMemory { reads } => {
+                for read in reads {
+                    if read.start <= end && read.end >= start {
+                        accept(read.clone());
                     }
                 }
             }
@@ -917,56 +997,25 @@ impl AlignmentSource {
                 index_path,
                 header_chroms,
             } => {
-                let target_name = match_header_chrom(chrom, header_chroms);
-                if let Some(idx_path) = index_path {
-                    let index = bam::bai::fs::read(idx_path).or_else(|_| {
-                        Err(anyhow!("Could not read BAI index {}", idx_path.display()))
-                    });
-                    if let Ok(bai) = index {
-                        let mut reader = bam::io::indexed_reader::Builder::default()
-                            .set_index(bai)
-                            .build_from_path(path)?;
-                        let header = reader.read_header()?;
-                        let p_start = Position::try_from(start.max(1) as usize)?;
-                        let p_end = Position::try_from(end.max(start).max(1) as usize)?;
-                        let region = Region::new(target_name.as_str(), p_start..=p_end);
-                        if let Ok(query) = reader.query(&header, &region) {
-                            for rec_res in query {
-                                let rec = rec_res?;
-                                total_in_region += 1;
-                                if reads.len() < max_reads {
-                                    if let Some(mut ar) =
-                                        convert_sam_record(&rec, &header, &target_name)
-                                    {
-                                        ar.compute_derived(start, ref_seq);
-                                        reads.push(ar);
-                                    }
-                                } else {
-                                    downsampled = true;
-                                }
-                            }
+                let name = match_header_chrom(chrom, header_chroms);
+                if let Some(idx) = index_path {
+                    let bai = bam::bai::fs::read(idx)
+                        .with_context(|| format!("Cannot read BAI index {}", idx.display()))?;
+                    let mut reader = bam::io::indexed_reader::Builder::default()
+                        .set_index(bai)
+                        .build_from_path(path)?;
+                    let header = reader.read_header()?;
+                    for rec in reader.query(&header, &region(&name)?)? {
+                        if let Some(r) = convert_sam_record(&rec?, &header, &name) {
+                            accept(r);
                         }
                     }
                 } else {
-                    // Fallback linear scan for unindexed BAM
                     let mut reader = bam::io::reader::Builder::default().build_from_path(path)?;
                     let header = reader.read_header()?;
-                    let target_canon = canonical_chrom(chrom);
-                    for rec_res in reader.records() {
-                        let rec = rec_res?;
-                        if let Some(mut ar) = convert_sam_record(&rec, &header, &target_name) {
-                            if canonical_chrom(&ar.chrom) == target_canon
-                                && ar.end >= start
-                                && ar.start <= end
-                            {
-                                total_in_region += 1;
-                                if reads.len() < max_reads {
-                                    ar.compute_derived(start, ref_seq);
-                                    reads.push(ar);
-                                } else {
-                                    downsampled = true;
-                                }
-                            }
+                    for rec in reader.records() {
+                        if let Some(r) = convert_sam_record(&rec?, &header, &name) {
+                            accept(r);
                         }
                     }
                 }
@@ -975,26 +1024,12 @@ impl AlignmentSource {
                 path,
                 header_chroms,
             } => {
-                let target_name = match_header_chrom(chrom, header_chroms);
-                let target_canon = canonical_chrom(chrom);
-                let file = File::open(path)?;
-                let mut reader = sam::io::Reader::new(BufReader::new(file));
+                let name = match_header_chrom(chrom, header_chroms);
+                let mut reader = sam::io::Reader::new(BufReader::new(File::open(path)?));
                 let header = reader.read_header()?;
-                for rec_res in reader.record_bufs(&header) {
-                    let rec = rec_res?;
-                    if let Some(mut ar) = convert_sam_record(&rec, &header, &target_name) {
-                        if canonical_chrom(&ar.chrom) == target_canon
-                            && ar.end >= start
-                            && ar.start <= end
-                        {
-                            total_in_region += 1;
-                            if reads.len() < max_reads {
-                                ar.compute_derived(start, ref_seq);
-                                reads.push(ar);
-                            } else {
-                                downsampled = true;
-                            }
-                        }
+                for rec in reader.record_bufs(&header) {
+                    if let Some(r) = convert_sam_record(&rec?, &header, &name) {
+                        accept(r);
                     }
                 }
             }
@@ -1004,36 +1039,23 @@ impl AlignmentSource {
                 fasta_path,
                 header_chroms,
             } => {
-                let target_name = match_header_chrom(chrom, header_chroms);
+                let name = match_header_chrom(chrom, header_chroms);
                 let repo = fasta_path
-                    .as_ref()
-                    .and_then(|p| build_fasta_repository(p).ok());
-
-                if let Some(crai_p) = crai_path {
-                    let crai = cram::crai::fs::read(crai_p)?;
+                    .as_deref()
+                    .map(build_fasta_repository)
+                    .transpose()?;
+                if let Some(idx) = crai_path {
+                    let crai = cram::crai::fs::read(idx)
+                        .with_context(|| format!("Cannot read CRAI index {}", idx.display()))?;
                     let mut builder = cram::io::indexed_reader::Builder::default().set_index(crai);
                     if let Some(r) = repo {
                         builder = builder.set_reference_sequence_repository(r);
                     }
                     let mut reader = builder.build_from_path(path)?;
                     let header = reader.read_header()?;
-                    let p_start = Position::try_from(start.max(1) as usize)?;
-                    let p_end = Position::try_from(end.max(start).max(1) as usize)?;
-                    let region = Region::new(target_name.as_str(), p_start..=p_end);
-                    if let Ok(query) = reader.query(&header, &region) {
-                        for rec_res in query {
-                            let rec = rec_res?;
-                            total_in_region += 1;
-                            if reads.len() < max_reads {
-                                if let Some(mut ar) =
-                                    convert_sam_record(&rec, &header, &target_name)
-                                {
-                                    ar.compute_derived(start, ref_seq);
-                                    reads.push(ar);
-                                }
-                            } else {
-                                downsampled = true;
-                            }
+                    for rec in reader.query(&header, &region(&name)?)? {
+                        if let Some(r) = convert_sam_record(&rec?, &header, &name) {
+                            accept(r);
                         }
                     }
                 } else {
@@ -1043,37 +1065,23 @@ impl AlignmentSource {
                     }
                     let mut reader = builder.build_from_path(path)?;
                     let header = reader.read_header()?;
-                    let target_canon = canonical_chrom(chrom);
-                    for rec_res in reader.records(&header) {
-                        let rec = rec_res?;
-                        if let Some(mut ar) = convert_sam_record(&rec, &header, &target_name) {
-                            if canonical_chrom(&ar.chrom) == target_canon
-                                && ar.end >= start
-                                && ar.start <= end
-                            {
-                                total_in_region += 1;
-                                if reads.len() < max_reads {
-                                    ar.compute_derived(start, ref_seq);
-                                    reads.push(ar);
-                                } else {
-                                    downsampled = true;
-                                }
-                            }
+                    for rec in reader.records(&header) {
+                        if let Some(r) = convert_sam_record(&rec?, &header, &name) {
+                            accept(r);
                         }
                     }
                 }
             }
         }
-
-        let (coverage, junctions) = compute_pileup_and_junctions(&reads, start, end, ref_seq);
-
+        let (coverage, junctions) = pile.finish();
         Ok(AlignmentQueryResult {
             reads,
             coverage,
             coverage_start: start,
             junctions,
-            downsampled,
+            downsampled: eligible > max_reads,
             total_in_region,
+            eligible,
         })
     }
 }
@@ -1096,10 +1104,7 @@ fn match_header_chrom(query: &str, header_chroms: &[(String, u64)]) -> String {
         return name.clone();
     }
     let qc = canonical_chrom(query);
-    if let Some((name, _)) = header_chroms
-        .iter()
-        .find(|(n, _)| canonical_chrom(n) == qc)
-    {
+    if let Some((name, _)) = header_chroms.iter().find(|(n, _)| canonical_chrom(n) == qc) {
         return name.clone();
     }
     query.to_string()
@@ -1215,11 +1220,7 @@ fn convert_sam_record<R: SamRecordTrait>(
     }
 
     let seq: Vec<u8> = rec.sequence().iter().collect();
-    let qual: Vec<u8> = rec
-        .quality_scores()
-        .iter()
-        .filter_map(|q| q.ok())
-        .collect();
+    let qual: Vec<u8> = rec.quality_scores().iter().filter_map(|q| q.ok()).collect();
 
     let mut tags = Vec::new();
     for field_res in rec.data().iter() {
