@@ -270,10 +270,10 @@ pub fn draw_track(
     }
 
     // Left Track Header Content + Context Menu
+    let filter = track.alignment_opts.filter();
     draw_track_header(ui, header_rect, track, palette, &mut out);
 
     // Context menu on data canvas too
-    let filter = track.alignment_opts.filter();
     data_resp.context_menu(|ui| {
         draw_track_context_menu(ui, track, &mut out);
     });

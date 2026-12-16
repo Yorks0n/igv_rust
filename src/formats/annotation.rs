@@ -564,7 +564,7 @@ impl AnnotationSource {
                 for (idx, item) in iter.enumerate() {
                     let item = item.map_err(|e| anyhow::anyhow!("BigBed record: {}", e))?;
                     let line = format!(
-                        "{}\\t{}\\t{}\\t{}",
+                        "{}\t{}\t{}\t{}",
                         target_chr, item.start, item.end, item.rest
                     );
                     if let Some(feat) = parse_bed_line(&line, idx) {
