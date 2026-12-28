@@ -89,6 +89,7 @@ pub struct IgvApp {
 
 impl IgvApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
+        crate::ui::file_dialog::init_platform_menu();
         let mut next_track_id = 1u64;
         let mut status_message;
 
@@ -849,7 +850,7 @@ impl eframe::App for IgvApp {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open Reference FASTA...").clicked() {
                         ui.close_menu();
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .add_filter("FASTA", &["fa", "fasta", "fna", "gz", "bgz"])
                             .pick_file()
                         {
@@ -861,7 +862,7 @@ impl eframe::App for IgvApp {
                         .clicked()
                     {
                         ui.close_menu();
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .add_filter("UCSC CytoBand", &["txt", "gz", "bed"])
                             .pick_file()
                         {
@@ -870,7 +871,7 @@ impl eframe::App for IgvApp {
                     }
                     if ui.button("Open Track(s)...").clicked() {
                         ui.close_menu();
-                        if let Some(paths) = rfd::FileDialog::new()
+                        if let Some(paths) = crate::ui::file_dialog::FileDialog::new()
                             .add_filter(
                                 "Genomics Tracks",
                                 &[
@@ -892,7 +893,7 @@ impl eframe::App for IgvApp {
                     ui.separator();
                     if ui.button("Open Session (.json)...").clicked() {
                         ui.close_menu();
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .add_filter("IGV-Rust Session", &["json"])
                             .pick_file()
                         {
@@ -901,7 +902,7 @@ impl eframe::App for IgvApp {
                     }
                     if ui.button("Save Session (.json)...").clicked() {
                         ui.close_menu();
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .set_file_name("igv_session.json")
                             .add_filter("IGV-Rust Session", &["json"])
                             .save_file()
@@ -918,7 +919,7 @@ impl eframe::App for IgvApp {
                             self.viewport.locus.start,
                             self.viewport.locus.end
                         );
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .set_file_name(default_name)
                             .add_filter("PNG Image", &["png"])
                             .save_file()
@@ -934,7 +935,7 @@ impl eframe::App for IgvApp {
                             self.viewport.locus.start,
                             self.viewport.locus.end
                         );
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .set_file_name(default_name)
                             .add_filter("SVG Vector", &["svg"])
                             .save_file()
@@ -1010,7 +1011,7 @@ impl eframe::App for IgvApp {
                     }
                     if ui.button("Import ROIs from BED...").clicked() {
                         ui.close_menu();
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .add_filter("BED", &["bed"])
                             .pick_file()
                         {
@@ -1028,7 +1029,7 @@ impl eframe::App for IgvApp {
                     }
                     if ui.button("Export ROIs to BED...").clicked() {
                         ui.close_menu();
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .set_file_name("igv_regions.bed")
                             .add_filter("BED", &["bed"])
                             .save_file()
@@ -1082,7 +1083,7 @@ impl eframe::App for IgvApp {
                     ui.separator();
                     if ui.button("Run IGV Batch Script...").clicked() {
                         ui.close_menu();
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .add_filter("Batch Script", &["txt", "bat", "igv"])
                             .pick_file()
                         {
@@ -1356,7 +1357,7 @@ impl eframe::App for IgvApp {
                             self.viewport.locus.start,
                             self.viewport.locus.end
                         );
-                        if let Some(p) = rfd::FileDialog::new()
+                        if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                             .set_file_name(default_name)
                             .add_filter("PNG Image", &["png"])
                             .save_file()
@@ -1433,7 +1434,7 @@ impl eframe::App for IgvApp {
                             default_name,
                             content,
                         } => {
-                            if let Some(p) = rfd::FileDialog::new()
+                            if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                                 .set_file_name(default_name)
                                 .add_filter("FASTA", &["fa", "fasta"])
                                 .save_file()
@@ -1588,7 +1589,7 @@ impl eframe::App for IgvApp {
                             let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
                             ui.add_space(pad);
                             if ui.button("Open Reference FASTA...").clicked() {
-                                if let Some(p) = rfd::FileDialog::new()
+                                if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                                     .add_filter("FASTA", &["fa", "fasta", "fna", "gz", "bgz"])
                                     .pick_file()
                                 {
@@ -1596,7 +1597,7 @@ impl eframe::App for IgvApp {
                                 }
                             }
                             if ui.button("Open Track(s)...").clicked() {
-                                if let Some(paths) = rfd::FileDialog::new()
+                                if let Some(paths) = crate::ui::file_dialog::FileDialog::new()
                                     .add_filter(
                                         "Genomics Tracks",
                                         &[
@@ -1613,7 +1614,7 @@ impl eframe::App for IgvApp {
                                 }
                             }
                             if ui.button("Open Session...").clicked() {
-                                if let Some(p) = rfd::FileDialog::new()
+                                if let Some(p) = crate::ui::file_dialog::FileDialog::new()
                                     .add_filter("IGV-Rust Session", &["json"])
                                     .pick_file()
                                 {
@@ -1739,7 +1740,7 @@ impl eframe::App for IgvApp {
                         );
                         ui.add_space(12.0);
                         if ui.button("Open Track(s)...").clicked() {
-                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                            if let Some(paths) = crate::ui::file_dialog::FileDialog::new().pick_files() {
                                 for p in paths {
                                     self.open_track_path(&p);
                                 }
@@ -1871,7 +1872,7 @@ impl IgvApp {
     fn draw_track_manager(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.small_button("+ Add Track").clicked() {
-                if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                if let Some(paths) = crate::ui::file_dialog::FileDialog::new().pick_files() {
                     for p in paths {
                         self.open_track_path(&p);
                     }
