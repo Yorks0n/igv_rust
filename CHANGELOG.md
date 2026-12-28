@@ -1,5 +1,10 @@
 # Changes
 
+## 0.3.1
+
+- Fix macOS file open/save dialogs (`NSOpenPanel` / `NSSavePanel`) so `Edit` menu shortcuts (`Cmd+V`, `Cmd+C`, `Cmd+X`, `Cmd+A`, `Cmd+Z`) work properly inside native panels and `Cmd+Shift+G` Go-to-Folder sheets.
+- Support pasting a copied local file or folder (Finder `Cmd+C` or copied path text) directly with `Cmd+V` inside macOS file dialogs to immediately jump to that folder or the copied file's parent directory.
+
 ## 0.3.0
 
 - Add a lightweight pure-Rust BLAT-like sequence alignment tool (`Cmd/Ctrl+F`, toolbar `BLAT`, or `Tools -> Sequence Alignment / BLAT`) to quickly locate DNA/RNA or multi-FASTA fragments on the loaded reference genome without external index files.
