@@ -39,6 +39,7 @@ pub enum InspectorAction {
     Goto(GenomicLocus),
     CopyText { text: String, label: String },
     SaveFasta { default_name: String, content: String },
+    BlatSequence { name: String, seq: String },
     Close,
 }
 
@@ -172,6 +173,17 @@ pub fn draw_inspector_panel(
                     action = InspectorAction::CopyText {
                         text: String::from_utf8_lossy(&read.seq).into_owned(),
                         label: format!("read sequence ({} bp)", read.seq.len()),
+                    };
+                }
+                if !read.seq.is_empty()
+                    && ui
+                        .small_button("BLAT Seq")
+                        .on_hover_text("Align this read sequence against the loaded reference genome")
+                        .clicked()
+                {
+                    action = InspectorAction::BlatSequence {
+                        name: read.qname.clone(),
+                        seq: String::from_utf8_lossy(&read.seq).into_owned(),
                     };
                 }
             });
@@ -563,6 +575,22 @@ pub fn draw_inspector_panel(
                                     state.seq_opts.mode.short_tag().to_lowercase()
                                 ),
                                 content: seq_data.fasta.clone(),
+                            };
+                        }
+                        if state.seq_opts.mode != FeatureSeqMode::Protein
+                            && seq_data.length >= crate::core::blat::MIN_QUERY_LEN
+                            && ui
+                                .small_button("BLAT Seq")
+                                .on_hover_text("Align extracted nucleotide sequence against the reference genome")
+                                .clicked()
+                        {
+                            action = InspectorAction::BlatSequence {
+                                name: format!(
+                                    "{}_{}",
+                                    disp_name,
+                                    state.seq_opts.mode.short_tag()
+                                ),
+                                seq: seq_data.plain_sequence.clone(),
                             };
                         }
                     });

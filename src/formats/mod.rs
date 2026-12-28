@@ -42,13 +42,14 @@ pub enum TrackSource {
     Signal(SignalSource),
 }
 
+#[derive(Clone)]
 pub enum TrackCache {
     Empty,
-    Alignment(AlignmentQueryResult),
-    Variant(VariantQueryResult),
-    Annotation(Vec<AnnotationFeature>),
-    Signal(Vec<SignalBin>),
-    Density { bins: Vec<SignalBin>, total: usize },
+    Alignment(Arc<AlignmentQueryResult>),
+    Variant(Arc<VariantQueryResult>),
+    Annotation(Arc<Vec<AnnotationFeature>>),
+    Signal(Arc<Vec<SignalBin>>),
+    Density { bins: Arc<Vec<SignalBin>>, total: usize },
     Message(String),
     Error(String),
 }
@@ -400,16 +401,16 @@ impl TrackSource {
             }
             Self::Alignment(src) => {
                 let mut window = window.map(|w| w.lock().unwrap_or_else(|e| e.into_inner()));
-                TrackCache::Alignment(src.query_window(
+                TrackCache::Alignment(Arc::new(src.query_window(
                     locus,
                     ref_seq,
                     4000,
                     filter,
                     window.as_deref_mut(),
                     cancelled,
-                )?)
+                )?))
             }
-            Self::Signal(src) => TrackCache::Signal(src.query(chrom, start, end, pixels)?),
+            Self::Signal(src) => TrackCache::Signal(Arc::new(src.query(chrom, start, end, pixels)?)),
             Self::Annotation(src) => {
                 let mut detail = Vec::new();
                 let mut overview = Density::new(start, end);
@@ -422,7 +423,7 @@ impl TrackSource {
                 if overview.total > 5000 {
                     overview.finish()
                 } else {
-                    TrackCache::Annotation(detail)
+                    TrackCache::Annotation(Arc::new(detail))
                 }
             }
             Self::Variant(src) => {
@@ -439,10 +440,10 @@ impl TrackSource {
                 if overview.total > limit {
                     overview.finish()
                 } else {
-                    TrackCache::Variant(VariantQueryResult {
+                    TrackCache::Variant(Arc::new(VariantQueryResult {
                         samples: src.samples().to_vec(),
                         variants: detail,
-                    })
+                    }))
                 }
             }
         })
@@ -490,7 +491,7 @@ impl Density {
             })
             .collect();
         TrackCache::Density {
-            bins,
+            bins: Arc::new(bins),
             total: self.total,
         }
     }

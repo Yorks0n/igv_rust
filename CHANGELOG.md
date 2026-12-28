@@ -1,5 +1,12 @@
 # Changes
 
+## 0.3.0
+
+- Add a lightweight pure-Rust BLAT-like sequence alignment tool (`Cmd/Ctrl+F`, toolbar `BLAT`, or `Tools -> Sequence Alignment / BLAT`) to quickly locate DNA/RNA or multi-FASTA fragments on the loaded reference genome without external index files.
+- Support adaptive 2-bit k-mer seeding with bitset filtering, streaming chunked reference scanning (parallel across chromosomes for plain FASTA and in-memory genomes), Gotoh banded affine-gap Smith-Waterman refinement, and multi-exon spliced chaining (`N` skips with canonical splice-boundary scoring).
+- Display multi-locus results in a resizable bottom drawer with chromosome distribution filter pills, strand/exact filters, sortable virtualized hit table (`ScrollArea::show_rows`), query-coverage minimap, and lazily cached pairwise alignment viewer; show hits on the chromosome ideogram, an interactive BLAT canvas strip with mismatch/indel overlays, and vertical highlight guides across tracks, plus one-click `Pin Track` and Inspector `BLAT Seq`.
+- Add `Arc`-backed O(1) `TrackCache`, bounded LRU reference/track viewport caching, and low-priority background prefetching of adjacent hits for instantaneous, flicker-free switching via clicks, `F3` / `Shift+F3`, or `Up` / `Down`.
+
 ## 0.2.0
 
 - Open files and restore sessions in the background. Keep the current session on a failed restore. Process queued navigation after imports and wait for current data before writing snapshots.

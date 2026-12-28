@@ -4,6 +4,7 @@ use crate::core::color::IgvPalette;
 use crate::core::cytoband::{CytoBandSet, CytoStain};
 use crate::core::genome::{complement_base, translate_slice_frame};
 use crate::core::locus::{GenomicLocus, Viewport, format_bp_number, format_span};
+use crate::ui::blat_panel::BlatIdeogramMarker;
 
 pub struct IdeogramAction {
     pub jump_to: Option<GenomicLocus>,
@@ -23,6 +24,7 @@ pub fn draw_ideogram(
     cytobands: &CytoBandSet,
     palette: &IgvPalette,
     left_panel_w: f32,
+    blat_markers: &[BlatIdeogramMarker],
 ) -> Option<GenomicLocus> {
     let total_w = ui.available_width().max(left_panel_w + 200.0);
     let height = 26.0;
@@ -167,6 +169,37 @@ pub fn draw_ideogram(
         Stroke::new(1.0, palette.track_border),
         egui::StrokeKind::Inside,
     );
+
+    // BLAT alignment hit markers along this chromosome (unselected first, then active on top)
+    for selected_pass in [false, true] {
+        for m in blat_markers {
+            if m.is_selected != selected_pass {
+                continue;
+            }
+            let mf0 = ((m.start.saturating_sub(1)) as f64 / chr_len).clamp(0.0, 1.0) as f32;
+            let mf1 = (m.end as f64 / chr_len).clamp(0.0, 1.0) as f32;
+            let mx0 = bar_rect.left() + mf0 * bar_rect.width();
+            let mx1 = (bar_rect.left() + mf1 * bar_rect.width()).max(mx0 + if m.is_selected { 3.0 } else { 2.0 });
+            let mr = Rect::from_min_max(
+                Pos2::new(
+                    mx0.clamp(bar_rect.left(), bar_rect.right() - 2.0),
+                    bar_rect.top() - if m.is_selected { 1.5 } else { 0.0 },
+                ),
+                Pos2::new(
+                    mx1.clamp(bar_rect.left() + 2.0, bar_rect.right()),
+                    bar_rect.bottom() + if m.is_selected { 1.5 } else { 0.0 },
+                ),
+            );
+            let col = if m.is_selected {
+                Color32::from_rgb(245, 158, 11)
+            } else if m.is_minus {
+                Color32::from_rgba_unmultiplied(59, 130, 246, 210)
+            } else {
+                Color32::from_rgba_unmultiplied(16, 185, 129, 210)
+            };
+            painter.rect_filled(mr, 1.0, col);
+        }
+    }
 
     // Viewport red box indicator
     let f0 = ((viewport.locus.start - 1) as f64 / chr_len) as f32;

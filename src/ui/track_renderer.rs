@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
 use crate::core::color::IgvPalette;
-use crate::core::locus::{Viewport, format_bp_number};
+use crate::core::locus::{GenomicLocus, Viewport, format_bp_number};
 use crate::export::pick_read_color;
 use crate::formats::alignment::{
     AlignmentQueryResult, DisplayMode, ReadColorBy, ReadGroupBy, ReadSortBy,
@@ -34,6 +34,7 @@ pub fn draw_track(
     viewport: &Viewport,
     palette: &IgvPalette,
     bookmarks: &[RegionBookmark],
+    active_blat_locus: Option<&GenomicLocus>,
     left_panel_w: f32,
     show_center_line: bool,
     hover_x: Option<f32>,
@@ -119,6 +120,33 @@ pub fn draw_track(
             data_painter.line_segment(
                 [r.right_top(), r.right_bottom()],
                 Stroke::new(1.0, palette.roi_border),
+            );
+        }
+    }
+
+    // Subtle vertical guide band for the currently selected BLAT hit
+    if let Some(hl) = active_blat_locus {
+        if hl.chrom == viewport.locus.chrom
+            && hl.end >= viewport.locus.start
+            && hl.start <= viewport.locus.end
+        {
+            let (hx0, hx1) =
+                viewport.interval_to_x(hl.start, hl.end, data_rect.left(), data_w);
+            let hr = Rect::from_min_max(
+                Pos2::new(hx0.max(data_rect.left()), data_rect.top()),
+                Pos2::new(
+                    hx1.min(data_rect.right()).max(hx0.max(data_rect.left()) + 2.0),
+                    data_rect.bottom(),
+                ),
+            );
+            data_painter.rect_filled(hr, 0.0, Color32::from_rgba_unmultiplied(16, 185, 129, 24));
+            data_painter.line_segment(
+                [hr.left_top(), hr.left_bottom()],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 130)),
+            );
+            data_painter.line_segment(
+                [hr.right_top(), hr.right_bottom()],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 130)),
             );
         }
     }

@@ -389,3 +389,277 @@ fn test_fuzzy_gene_id_and_partial_search() {
     let loc4 = src.lookup_name("loc_tp53").unwrap();
     assert_eq!(loc4.start, 1000);
 }
+
+#[test]
+fn test_blat_plain_fasta_multi_chrom_multi_loci_and_panel_state() {
+    use igv_rust::core::blat::{
+        BlatOptions, SearchScope, SearchStrand, build_pairwise_alignment, run_blat_search,
+    };
+    use igv_rust::ui::blat_panel::{BlatPanelState, HitSortBy};
+
+    let dir = tempdir().unwrap();
+    let fa_path = dir.path().join("multi_chrom.fa");
+
+    let bases = [b'A', b'C', b'G', b'T'];
+    let make_seq = |seed: u64, len: usize| -> Vec<u8> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                bases[((x >> 33) % 4) as usize]
+            })
+            .collect()
+    };
+
+    let mut chr1 = make_seq(0xAA01, 40_000);
+    let mut chr2 = make_seq(0xBB02, 40_000);
+    let mut chr3 = make_seq(0xCC03, 40_000);
+
+    // 48bp unique motif planted at 4 loci across 3 chromosomes (+ exact, - exact, + 1mm, + 2bp ins)
+    let motif = b"GCTAGCATGCTAGTCGGATCGTAGCTAGGCTACGTAGCTAGCTAGCTA";
+    let motif_rc = reverse_complement(motif);
+    chr1[5_000..5_000 + motif.len()].copy_from_slice(motif); // chr1:5001 (+) exact
+    chr2[12_000..12_000 + motif_rc.len()].copy_from_slice(&motif_rc); // chr2:12001 (-) exact
+    let mut with_mm = motif.to_vec();
+    with_mm[18] = if with_mm[18] == b'A' { b'G' } else { b'A' };
+    chr3[22_000..22_000 + with_mm.len()].copy_from_slice(&with_mm); // chr3:22001 (+) 1mm
+    // Also plant a 2bp deletion in chr1 at 30_001 (meaning motif has a 2bp insertion vs chr1)
+    let mut with_del = motif.to_vec();
+    with_del.remove(24);
+    with_del.remove(24);
+    chr1[30_000..30_000 + with_del.len()].copy_from_slice(&with_del); // chr1:30001 (+)
+
+    // Write wrapped 60-bp Plain FASTA to disk (exercises streaming PlainFasta reader)
+    let mut fasta_content = String::new();
+    for (name, seq) in [("chr1", &chr1), ("chr2", &chr2), ("chr3", &chr3)] {
+        fasta_content.push_str(&format!(">{name}\n"));
+        for chunk in seq.chunks(60) {
+            fasta_content.push_str(std::str::from_utf8(chunk).unwrap());
+            fasta_content.push('\n');
+        }
+    }
+    std::fs::write(&fa_path, fasta_content).unwrap();
+
+    let genome = ReferenceGenome::open(&fa_path).unwrap();
+    let opts = BlatOptions {
+        min_identity_pct: 85.0,
+        min_query_cov_pct: 80.0,
+        ..Default::default()
+    };
+    let res = run_blat_search(
+        &genome,
+        &format!(">probe_A\n{}", std::str::from_utf8(motif).unwrap()),
+        &opts,
+        &GenomicLocus::new("chr1", 1, 1000),
+    )
+    .unwrap();
+
+    assert_eq!(res.hits.len(), 4, "expected 4 hits across 3 chroms: {:#?}", res.hits);
+    assert!(res.hits.iter().any(|h| h.chrom == "chr1" && h.start == 5001 && h.is_exact()));
+    assert!(res.hits.iter().any(|h| h.chrom == "chr2" && h.start == 12001 && h.strand == Strand::Minus && h.is_exact()));
+    assert!(res.hits.iter().any(|h| h.chrom == "chr3" && h.start == 22001 && h.mismatches == 1));
+    assert!(res.hits.iter().any(|h| h.chrom == "chr1" && h.start == 30001 && h.insertions == 2));
+
+    // Verify pairwise alignment works on reverse-strand hit & indel hit
+    for h in &res.hits {
+        let pw = build_pairwise_alignment(&genome, h, &res.queries[0].seq, 50).unwrap();
+        assert!(!pw.rows.is_empty());
+        assert!(pw.plain_text.contains(&h.chrom));
+        let feat = h.to_annotation_feature(1);
+        assert_eq!(feat.chrom, h.chrom);
+        assert_eq!(feat.start, h.start);
+    }
+
+    // Verify CurrentChromosome scope restricts to chr1 (2 hits)
+    let chr1_only = run_blat_search(
+        &genome,
+        std::str::from_utf8(motif).unwrap(),
+        &BlatOptions {
+            scope: SearchScope::CurrentChromosome,
+            ..opts.clone()
+        },
+        &GenomicLocus::new("chr1", 1, 1000),
+    )
+    .unwrap();
+    assert_eq!(chr1_only.hits.len(), 2);
+    assert!(chr1_only.hits.iter().all(|h| h.chrom == "chr1"));
+
+    // Verify Minus-only strand filter finds only chr2
+    let minus_only = run_blat_search(
+        &genome,
+        std::str::from_utf8(motif).unwrap(),
+        &BlatOptions {
+            strand: SearchStrand::Minus,
+            ..opts.clone()
+        },
+        &GenomicLocus::new("chr1", 1, 1000),
+    )
+    .unwrap();
+    assert_eq!(minus_only.hits.len(), 1);
+    assert_eq!(minus_only.hits[0].chrom, "chr2");
+
+    // Verify BlatPanelState multi-hit filtering, stepping, ideogram markers, and adjacent prefetching
+    let mut panel = BlatPanelState::default();
+    panel.set_result(res);
+    assert_eq!(panel.filtered_len(), 4);
+    assert_eq!(panel.ideogram_markers_for("chr1").len(), 2);
+    assert_eq!(panel.ideogram_markers_for("chr2").len(), 1);
+
+    // Adjacent prefetch loci from hit 0 should include neighbors (hit 1, hit 2)
+    let prefetch = panel.adjacent_prefetch_loci(&genome, 500);
+    assert!(!prefetch.is_empty());
+
+    // Step forward and wrap around cleanly
+    let mut visited = Vec::new();
+    for _ in 0..4 {
+        let (hid, loc) = panel.step_hit(1, &genome, 500).unwrap();
+        visited.push((hid, loc.chrom));
+    }
+    assert_eq!(visited.len(), 4);
+
+    // Exact-only filter narrows to the 2 exact hits
+    panel.exact_only = true;
+    panel.rebuild_filtered_indices();
+    assert_eq!(panel.filtered_len(), 2);
+
+    // Chrom filter narrows to chr1 exact hit only
+    panel.chrom_filter = Some("chr1".into());
+    panel.sort_by = HitSortBy::Position;
+    panel.rebuild_filtered_indices();
+    assert_eq!(panel.filtered_len(), 1);
+}
+
+#[test]
+fn test_blat_multi_hit_switching_in_app() {
+    use eframe::App;
+    use egui::{Event, Key, Modifiers};
+    use igv_rust::ui::app::{IgvApp, LaunchConfig};
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let fa_path = dir.path().join("app_blat.fa");
+    let bases = [b'A', b'C', b'G', b'T'];
+    let make_seq = |seed: u64, len: usize| -> Vec<u8> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                bases[((x >> 33) % 4) as usize]
+            })
+            .collect()
+    };
+    let mut c1 = make_seq(0x1234, 20_000);
+    let mut c2 = make_seq(0x5678, 20_000);
+    let motif = b"ACGTTGCATCGATCGTAGCTGATCGATCGTTAGCGATCGA";
+    c1[2_000..2_000 + motif.len()].copy_from_slice(motif);
+    c1[10_000..10_000 + motif.len()].copy_from_slice(motif);
+    c2[6_000..6_000 + motif.len()].copy_from_slice(&reverse_complement(motif));
+
+    let mut fa_txt = String::new();
+    for (name, seq) in [("chr1", &c1), ("chr2", &c2)] {
+        fa_txt.push_str(&format!(">{name}\n"));
+        for ch in seq.chunks(60) {
+            fa_txt.push_str(std::str::from_utf8(ch).unwrap());
+            fa_txt.push('\n');
+        }
+    }
+    std::fs::write(&fa_path, fa_txt).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = IgvApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        LaunchConfig {
+            genome: Some(fa_path),
+            cytoband: None,
+            tracks: vec![],
+            locus: None,
+            port: 0,
+            enable_socket: false,
+            batch: None,
+            load_demo: false,
+            theme: ThemeMode::Light,
+        },
+    );
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut run_frame = |events: Vec<Event>| {
+        let modifiers = match events.first() {
+            Some(Event::Key { modifiers, .. }) => *modifiers,
+            _ => Modifiers::NONE,
+        };
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1380.0, 880.0),
+                )),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| app.update(ctx, &mut frame),
+        )
+    };
+    let has_text = |out: &egui::FullOutput, needle: &str| -> bool {
+        out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains(needle),
+            _ => false,
+        })
+    };
+    let key = |k, modifiers| Event::Key {
+        key: k,
+        modifiers,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+    };
+
+    // Wait for async FASTA import to complete
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = run_frame(vec![]);
+        if has_text(&out, "Genome: app_blat.fa") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "FASTA import timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 1. Open BLAT drawer with Cmd/Ctrl+F
+    let out = run_frame(vec![key(Key::F, Modifiers::COMMAND)]);
+    assert!(
+        has_text(&out, "Sequence Alignment (BLAT)"),
+        "Cmd/Ctrl+F should open the BLAT drawer"
+    );
+
+    // 2. Paste query sequence & launch alignment with Cmd/Ctrl+Enter
+    let _ = run_frame(vec![Event::Paste(
+        String::from_utf8_lossy(motif).into_owned(),
+    )]);
+    let _ = run_frame(vec![key(Key::Enter, Modifiers::COMMAND)]);
+
+    // 3. Wait for async BLAT search to complete and display 3 hits
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = run_frame(vec![]);
+        if has_text(&out, "1 / 3") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "BLAT search did not finish with 3 hits");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 4. Step through hits with F3 and verify counter advances 1/3 -> 2/3 -> 3/3 -> 1/3
+    let out2 = run_frame(vec![key(Key::F3, Modifiers::NONE)]);
+    assert!(has_text(&out2, "2 / 3"), "F3 should advance to hit 2 / 3");
+    let out3 = run_frame(vec![key(Key::F3, Modifiers::NONE)]);
+    assert!(has_text(&out3, "3 / 3"), "F3 should advance to hit 3 / 3");
+    let out_back = run_frame(vec![key(Key::F3, Modifiers::SHIFT)]);
+    assert!(
+        has_text(&out_back, "2 / 3"),
+        "Shift+F3 should step back to hit 2 / 3"
+    );
+}

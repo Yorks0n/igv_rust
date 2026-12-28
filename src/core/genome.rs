@@ -206,6 +206,162 @@ impl ReferenceGenome {
     pub fn fasta_path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
+
+    /// True when multiple chromosomes can be streamed concurrently without lock contention.
+    pub fn supports_parallel_scan(&self) -> bool {
+        !matches!(&self.backend, ReferenceBackend::BgzfFasta { .. })
+    }
+
+    /// Stream 1-based inclusive `[start_1based, end_1based]` of a chromosome in sequential chunks
+    /// of up to `chunk_size` uppercase bases, retaining `overlap` trailing bases across consecutive
+    /// chunks so k-mer seeds / short hits spanning chunk boundaries are never missed.
+    pub fn stream_chromosome_chunks<F>(
+        &self,
+        chrom: &str,
+        start_1based: u64,
+        end_1based: u64,
+        chunk_size: usize,
+        overlap: usize,
+        cancelled: &std::sync::atomic::AtomicBool,
+        mut on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, &[u8]) -> Result<()>,
+    {
+        use std::sync::atomic::Ordering;
+
+        let resolved = resolve_chrom_name(chrom, &self.chromosomes)
+            .ok_or_else(|| anyhow!("Chromosome '{}' not found in reference", chrom))?;
+        let chrom_len = self
+            .chromosomes
+            .iter()
+            .find(|c| c.name == resolved)
+            .map(|c| c.length)
+            .unwrap_or(0);
+        let start = start_1based.max(1);
+        if chrom_len == 0 || start > chrom_len {
+            return Ok(());
+        }
+        let end = end_1based.min(chrom_len);
+        if end < start {
+            return Ok(());
+        }
+
+        let chunk_size = chunk_size.max(4096);
+        let overlap = overlap.min(chunk_size / 2);
+
+        match &self.backend {
+            ReferenceBackend::InMemory { sequences } => {
+                let seq = sequences
+                    .get(&resolved)
+                    .ok_or_else(|| anyhow!("Missing sequence '{}'", resolved))?;
+                let mut cur = start;
+                let mut upper_buf: Vec<u8> = Vec::new();
+                while cur <= end {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let c_end = (cur + chunk_size as u64 - 1).min(end);
+                    let s0 = (cur - 1) as usize;
+                    let e0 = (c_end as usize).min(seq.len());
+                    if s0 >= e0 {
+                        break;
+                    }
+                    let slice = &seq[s0..e0];
+                    if slice.iter().all(|b| !b.is_ascii_lowercase()) {
+                        on_chunk(cur, slice)?;
+                    } else {
+                        upper_buf.clear();
+                        upper_buf.extend(slice.iter().map(|b| b.to_ascii_uppercase()));
+                        on_chunk(cur, &upper_buf)?;
+                    }
+                    if c_end >= end {
+                        break;
+                    }
+                    cur = c_end.saturating_sub(overlap as u64) + 1;
+                }
+                Ok(())
+            }
+            ReferenceBackend::PlainFasta { path, records } => {
+                let rec = records
+                    .get(&resolved)
+                    .ok_or_else(|| anyhow!("Missing FAI record '{}'", resolved))?;
+                if rec.line_bases == 0 {
+                    return Ok(());
+                }
+                let s0 = start - 1;
+                let start_line = s0 / rec.line_bases;
+                let start_col = s0 % rec.line_bases;
+                let byte_start = rec.offset + start_line * rec.line_width + start_col;
+
+                let mut file = File::open(path)?;
+                file.seek(SeekFrom::Start(byte_start))?;
+
+                let total_bases = (end - start + 1) as usize;
+                let mut remaining = total_bases;
+                let mut raw = vec![0u8; 262_144];
+                let mut buf = Vec::with_capacity(chunk_size + 1024);
+                let mut chunk_start = start;
+
+                while remaining > 0 {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let n = file.read(&mut raw)?;
+                    if n == 0 {
+                        break;
+                    }
+                    for &b in &raw[..n] {
+                        if b == b'\n' || b == b'\r' || b == b' ' {
+                            continue;
+                        }
+                        if b == b'>' {
+                            remaining = 0;
+                            break;
+                        }
+                        buf.push(b.to_ascii_uppercase());
+                        remaining -= 1;
+                        if buf.len() >= chunk_size {
+                            on_chunk(chunk_start, &buf)?;
+                            if cancelled.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let keep = overlap.min(buf.len());
+                            let advance = buf.len() - keep;
+                            buf.copy_within(advance.., 0);
+                            buf.truncate(keep);
+                            chunk_start += advance as u64;
+                        }
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+                if !buf.is_empty() && !cancelled.load(Ordering::Acquire) {
+                    on_chunk(chunk_start, &buf)?;
+                }
+                Ok(())
+            }
+            ReferenceBackend::BgzfFasta { .. } => {
+                let mut cur = start;
+                while cur <= end {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let c_end = (cur + chunk_size as u64 - 1).min(end);
+                    let seq = self.fetch_sequence(&resolved, cur, c_end)?;
+                    if !seq.is_empty() {
+                        on_chunk(cur, &seq)?;
+                    }
+                    if c_end >= end {
+                        break;
+                    }
+                    cur = c_end.saturating_sub(overlap as u64) + 1;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 fn find_fai_path(fasta_path: &Path) -> Option<PathBuf> {

@@ -3,6 +3,7 @@ use egui::{Align, Key, Layout, RichText, ScrollArea, SidePanel, TopBottomPanel};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::core::blat::spawn_blat_search;
 use crate::core::color::{IgvPalette, ThemeMode};
 use crate::core::cytoband::CytoBandSet;
 use crate::core::demo::build_demo_dataset;
@@ -10,11 +11,14 @@ use crate::core::genome::{ReferenceGenome, reverse_complement};
 use crate::core::locus::{ChromosomeInfo, GenomicLocus, Viewport, format_bp_number, format_span};
 use crate::export::{export_png_from_svg, export_svg_file, render_viewport_svg};
 use crate::formats::alignment::DisplayMode;
-use crate::formats::annotation::SearchHit;
+use crate::formats::annotation::{AnnotationSource, SearchHit};
 use crate::formats::{Track, TrackSource};
 use crate::remote::{RemoteCommand, RemoteControlHandle, parse_batch_file, start_with_repaint};
 use crate::session::{
     IgvSession, RegionBookmark, TrackSessionEntry, export_bookmarks_bed, import_bookmarks_bed,
+};
+use crate::ui::blat_panel::{
+    BlatPanelAction, BlatPanelState, draw_blat_canvas_strip, draw_blat_panel,
 };
 use crate::ui::ideogram::{draw_ideogram, draw_reference_sequence, draw_ruler};
 use crate::ui::inspector::{InspectedItem, InspectorAction, InspectorState, draw_inspector_panel};
@@ -71,6 +75,9 @@ pub struct IgvApp {
     // Bookmarks / ROIs
     bookmarks: Vec<RegionBookmark>,
     new_bookmark_name: String,
+
+    // Lightweight BLAT-like sequence alignment tool
+    blat: BlatPanelState,
 
     // Remote control & snapshots
     remote: Option<RemoteControlHandle>,
@@ -161,6 +168,7 @@ impl IgvApp {
             left_header_width: 196.0,
             bookmarks,
             new_bookmark_name: String::new(),
+            blat: BlatPanelState::default(),
             remote,
             pending_commands,
             snapshot_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -191,12 +199,12 @@ impl IgvApp {
     }
 
     fn refresh_data(&mut self) {
-        self.ref_seq_cache.clear();
         self.loader.request(
             self.genome.clone(),
             &self.viewport.locus,
             &mut self.tracks,
             self.signal_pixels,
+            &mut self.ref_seq_cache,
         );
         self.locus_input = if self.viewport.locus.chrom.is_empty() {
             String::new()
@@ -213,6 +221,128 @@ impl IgvApp {
             .unwrap_or(locus.end.max(10_000));
         self.viewport.navigate(locus, chr_len);
         self.needs_refresh = true;
+    }
+
+    fn start_blat_search(&mut self, ctx: &egui::Context) {
+        if let Some(prev) = self.blat.running.take() {
+            prev.cancel();
+        }
+        self.blat.error_msg = None;
+        let job = spawn_blat_search(
+            self.genome.clone(),
+            self.blat.query_text.clone(),
+            self.blat.opts.clone(),
+            self.viewport.locus.clone(),
+            Some(ctx.clone()),
+        );
+        self.blat.running = Some(job);
+        self.status_message = "Running sequence alignment (BLAT)...".into();
+    }
+
+    fn open_blat_and_run(&mut self, ctx: &egui::Context, name: &str, seq: &str) {
+        let fasta_like = format!(">{name}\n{seq}");
+        self.blat.open_with_query(fasta_like);
+        self.start_blat_search(ctx);
+    }
+
+    fn prefetch_adjacent_blat_hits(&mut self) {
+        let loci = self
+            .blat
+            .adjacent_prefetch_loci(&self.genome, self.viewport.locus.len());
+        if !loci.is_empty() {
+            self.loader.prefetch_loci(
+                self.genome.clone(),
+                &loci,
+                &self.tracks,
+                self.signal_pixels,
+            );
+        }
+    }
+
+    fn jump_to_blat_hit(&mut self, hit_id: usize, locus: GenomicLocus) {
+        self.blat.selected_hit_id = Some(hit_id);
+        self.navigate_to(locus);
+        // Apply immediately so cached switches complete synchronously in the same frame!
+        self.refresh_data();
+        self.prefetch_adjacent_blat_hits();
+        if let Some(hit) = self.blat.selected_hit() {
+            self.status_message = format!(
+                "BLAT hit {}:{}-{} ({}) · Id {:.1}% · Cov {:.1}% · Score {}",
+                hit.chrom,
+                format_bp_number(hit.start),
+                format_bp_number(hit.end),
+                hit.strand_char(),
+                hit.identity_pct,
+                hit.query_cov_pct,
+                hit.score
+            );
+        }
+    }
+
+    fn poll_blat(&mut self) {
+        let finished = match self.blat.running.as_mut() {
+            Some(job) => job.poll(),
+            None => return,
+        };
+        let Some(outcome) = finished else {
+            return;
+        };
+        self.blat.running = None;
+        match outcome {
+            Ok(res) => {
+                let n = res.hits.len();
+                let ms = res.elapsed_ms;
+                let cancelled = res.cancelled;
+                self.blat.set_result(res);
+                if cancelled {
+                    self.status_message = "Sequence alignment cancelled".into();
+                } else if n == 0 {
+                    self.status_message = format!("BLAT: 0 hits found ({ms:.1} ms)");
+                } else {
+                    if let Some(top) = self.blat.selected_hit().cloned() {
+                        let target = self
+                            .blat
+                            .target_locus_for_hit(&top, &self.genome, self.viewport.locus.len());
+                        self.jump_to_blat_hit(top.id, target);
+                    }
+                    self.status_message = format!(
+                        "BLAT: found {} hit{} in {:.1} ms (use F3 / Shift+F3 or Up/Down to switch)",
+                        n,
+                        if n == 1 { "" } else { "s" },
+                        ms
+                    );
+                }
+            }
+            Err(err) => {
+                self.blat.error_msg = Some(err.clone());
+                self.status_message = format!("BLAT failed: {err}");
+            }
+        }
+    }
+
+    fn pin_blat_hits_as_track(&mut self) {
+        let filtered = self.blat.filtered_hits();
+        if filtered.is_empty() {
+            return;
+        }
+        let qname = filtered[0].query_name.clone();
+        let features = filtered
+            .iter()
+            .enumerate()
+            .map(|(i, h)| h.to_annotation_feature(i + 1))
+            .collect();
+        let id = self.next_track_id;
+        self.next_track_id += 1;
+        let track_name = format!("BLAT: {} ({} hits)", qname, filtered.len());
+        let track = Track::new_annotation(
+            id,
+            track_name.clone(),
+            None,
+            AnnotationSource::from_features(features),
+        );
+        self.tracks.insert(0, track);
+        self.needs_refresh = true;
+        self.status_message = format!("Pinned track '{track_name}'");
     }
 
     fn navigate_by_query(&mut self, query: &str) {
@@ -280,6 +410,8 @@ impl IgvApp {
                 self.cytobands = bands;
                 self.inspected = None;
                 self.inspector_state.invalidate();
+                self.loader.clear_caches();
+                self.blat.reset_for_new_genome();
                 // Update any CRAM tracks with new reference path
                 for t in &mut self.tracks {
                     if let TrackSource::Alignment(
@@ -322,6 +454,8 @@ impl IgvApp {
                 self.next_track_id += tracks.len() as u64;
                 self.inspected = None;
                 self.inspector_state.invalidate();
+                self.loader.clear_caches();
+                self.blat.reset_for_new_genome();
                 for t in &tracks {
                     self.adopt_contigs(t);
                 }
@@ -409,6 +543,8 @@ impl IgvApp {
         self.viewport = Viewport::new(demo.initial_locus, chr_len);
         self.inspected = None;
         self.inspector_state.invalidate();
+        self.loader.clear_caches();
+        self.blat.reset_for_new_genome();
         self.status_message = "Loaded built-in TP53 Demo Dataset".into();
         self.needs_refresh = true;
     }
@@ -617,8 +753,9 @@ impl IgvApp {
 
 impl eframe::App for IgvApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 1. Drain remote socket / batch commands
+        // 1. Drain remote socket / batch commands & async BLAT search
         self.poll_imports(ctx);
+        self.poll_blat();
         self.process_remote_commands(ctx);
 
         // 2. Handle drag-and-drop files anywhere onto window
@@ -635,9 +772,18 @@ impl eframe::App for IgvApp {
 
         // 3. Global keyboard shortcuts (when no text field has focus)
         let wants_kb = ctx.wants_keyboard_input();
+        let mut blat_step_delta = 0isize;
         ctx.input(|i| {
             if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::L) {
                 self.focus_locus_input = true;
+            }
+            if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::F) {
+                self.blat.open = true;
+                self.blat.query_collapsed = false;
+                self.blat.focus_query_input = true;
+            }
+            if i.key_pressed(Key::F3) && self.blat.has_hits() {
+                blat_step_delta = if i.modifiers.shift { -1 } else { 1 };
             }
             if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::B) {
                 self.bookmarks.push(RegionBookmark {
@@ -675,6 +821,15 @@ impl eframe::App for IgvApp {
                 }
             }
         });
+
+        if blat_step_delta != 0 {
+            if let Some((hit_id, locus)) =
+                self.blat
+                    .step_hit(blat_step_delta, &self.genome, self.viewport.locus.len())
+            {
+                self.jump_to_blat_hit(hit_id, locus);
+            }
+        }
 
         if self.needs_refresh {
             self.refresh_data();
@@ -792,6 +947,7 @@ impl eframe::App for IgvApp {
                         ui.close_menu();
                         self.imports = Imports::default();
                         self.tracks.clear();
+                        self.loader.clear_caches();
                         self.inspected = None;
                         self.status_message = "Cleared all tracks".into();
                     }
@@ -889,6 +1045,16 @@ impl eframe::App for IgvApp {
                 });
 
                 ui.menu_button("Tools", |ui| {
+                    if ui
+                        .button("Sequence Alignment / BLAT... (Cmd/Ctrl+F)")
+                        .clicked()
+                    {
+                        self.blat.open = true;
+                        self.blat.query_collapsed = false;
+                        self.blat.focus_query_input = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui
                         .add_enabled(
                             !self.ref_seq_cache.is_empty(),
@@ -1143,6 +1309,24 @@ impl eframe::App for IgvApp {
                         self.show_inspector = !self.show_inspector;
                     }
 
+                    let blat_label = if self.blat.is_running() {
+                        "BLAT…".to_string()
+                    } else if self.blat.has_hits() {
+                        format!("BLAT ({})", self.blat.filtered_len())
+                    } else {
+                        "BLAT".to_string()
+                    };
+                    if ui
+                        .selectable_label(self.blat.open, blat_label)
+                        .on_hover_text("Lightweight Sequence Alignment / BLAT (Cmd/Ctrl+F)")
+                        .clicked()
+                    {
+                        self.blat.open = !self.blat.open;
+                        if self.blat.open && !self.blat.has_hits() {
+                            self.blat.focus_query_input = true;
+                        }
+                    }
+
                     let theme_icon = if self.theme == ThemeMode::Dark {
                         "Light"
                     } else {
@@ -1265,6 +1449,9 @@ impl eframe::App for IgvApp {
                                 }
                             }
                         }
+                        InspectorAction::BlatSequence { name, seq } => {
+                            self.open_blat_and_run(ctx, &name, &seq);
+                        }
                         InspectorAction::Close => {
                             self.show_inspector = false;
                         }
@@ -1272,7 +1459,7 @@ impl eframe::App for IgvApp {
                 });
         }
 
-        // 7. Bottom Status Bar
+        // 7. Bottom Status Bar (outermost bottom)
         TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if self.imports.busy() {
@@ -1303,6 +1490,81 @@ impl eframe::App for IgvApp {
                 });
             });
         });
+
+        // 7b. Dockable Resizable BLAT Sequence Alignment Drawer
+        if self.blat.open {
+            let mut blat_action = BlatPanelAction::None;
+            TopBottomPanel::bottom("blat_panel")
+                .resizable(true)
+                .default_height(265.0)
+                .height_range(135.0..=520.0)
+                .show(ctx, |ui| {
+                    let genome_ref = &self.genome;
+                    let loader_ref = &self.loader;
+                    let tracks_ref = &self.tracks;
+                    let sig_px = self.signal_pixels;
+                    blat_action = draw_blat_panel(
+                        ui,
+                        &mut self.blat,
+                        genome_ref,
+                        &self.viewport,
+                        !self.ref_seq_cache.is_empty(),
+                        self.theme,
+                        &palette,
+                        |loc| loader_ref.is_locus_cached(genome_ref, loc, tracks_ref, sig_px),
+                    );
+                });
+
+            match blat_action {
+                BlatPanelAction::None => {}
+                BlatPanelAction::RunSearch => self.start_blat_search(ctx),
+                BlatPanelAction::CancelSearch => {
+                    if let Some(job) = self.blat.running.as_ref() {
+                        job.cancel();
+                    }
+                    self.status_message = "Cancelling sequence alignment...".into();
+                }
+                BlatPanelAction::JumpToHit { hit_id, locus } => {
+                    self.jump_to_blat_hit(hit_id, locus);
+                }
+                BlatPanelAction::PrefetchRequested => {
+                    self.prefetch_adjacent_blat_hits();
+                }
+                BlatPanelAction::AddRoi {
+                    name,
+                    locus,
+                    description,
+                } => {
+                    self.bookmarks.push(RegionBookmark {
+                        name: name.clone(),
+                        locus,
+                        description,
+                        color: [16, 185, 129],
+                    });
+                    self.show_left_panel = true;
+                    self.left_tab = LeftTab::Bookmarks;
+                    self.status_message = format!("Added ROI '{name}'");
+                }
+                BlatPanelAction::PinAsTrack => {
+                    self.pin_blat_hits_as_track();
+                }
+                BlatPanelAction::CopyText { text, label } => {
+                    ctx.copy_text(text);
+                    self.status_message = format!("Copied {label}");
+                }
+                BlatPanelAction::UseViewportSequence => {
+                    let seq_str = String::from_utf8_lossy(&self.ref_seq_cache).into_owned();
+                    let hdr = format!(
+                        ">{}:{}-{}",
+                        self.viewport.locus.chrom,
+                        self.viewport.locus.start,
+                        self.viewport.locus.end
+                    );
+                    self.blat.query_text = format!("{hdr}\n{seq_str}");
+                    self.blat.query_collapsed = false;
+                }
+            }
+        }
 
         // 8. Central IGV Viewport (Welcome screen if completely empty, else Ideogram + Ruler + Reference + Tracks)
         self.hover_status.clear();
@@ -1374,13 +1636,17 @@ impl eframe::App for IgvApp {
 
                 let hover_x = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x);
 
-                // Ideogram
+                // Ideogram (with BLAT hit markers on current chromosome)
+                let ideogram_markers = self
+                    .blat
+                    .ideogram_markers_for(&self.viewport.locus.chrom);
                 if let Some(jump) = draw_ideogram(
                     ui,
                     &self.viewport,
                     &self.cytobands,
                     &palette,
                     self.left_header_width,
+                    &ideogram_markers,
                 ) {
                     self.navigate_to(jump);
                 }
@@ -1427,6 +1693,25 @@ impl eframe::App for IgvApp {
                     );
                 }
 
+                // Lightweight interactive BLAT Hits strip (when results exist & Canvas overlay enabled)
+                let (blat_clicked, blat_hover) = draw_blat_canvas_strip(
+                    ui,
+                    &self.blat,
+                    &self.viewport,
+                    &palette,
+                    self.left_header_width,
+                    hover_x,
+                );
+                if let Some(hs) = blat_hover {
+                    self.hover_status = hs;
+                }
+                if let Some(hit_id) = blat_clicked {
+                    self.blat.selected_hit_id = Some(hit_id);
+                    self.blat.scroll_to_selected = true;
+                    self.blat.open = true;
+                    self.prefetch_adjacent_blat_hits();
+                }
+
                 // Track Stack
                 let mut remove_id = None;
                 let mut move_up = None;
@@ -1434,6 +1719,12 @@ impl eframe::App for IgvApp {
                 let mut pan_bp = 0i64;
                 let mut zoom_ev = None;
                 let mut drag_done = false;
+
+                let active_blat_locus = if self.blat.show_on_canvas {
+                    self.blat.selected_hit().map(|h| h.locus())
+                } else {
+                    None
+                };
 
                 if self.tracks.is_empty() {
                     ui.vertical_centered(|ui| {
@@ -1470,6 +1761,7 @@ impl eframe::App for IgvApp {
                                     &self.viewport,
                                     &palette,
                                     &self.bookmarks,
+                                    active_blat_locus.as_ref(),
                                     self.left_header_width,
                                     self.show_center_line,
                                     hover_x,
@@ -1553,6 +1845,7 @@ impl eframe::App for IgvApp {
                     ui.label("• Double-click on a track to zoom in 2x at cursor");
                     ui.label("• Ctrl/Cmd + Mouse Wheel (or trackpad pinch) to zoom smoothly");
                     ui.label("• + / - keys to zoom in / out; Left / Right arrows to pan (Shift for 50%)");
+                    ui.label("• Cmd/Ctrl + F to open Sequence Alignment (BLAT); F3 / Shift+F3 or Up/Down to switch hits");
                     ui.label("• Right-click any track for Color By, Sort By, Group By, Sashimi, Scale options");
                     ui.label("• Click any read, variant, gene, or coverage bar to open it in the Inspector");
                     ui.label("• Drag & drop FASTA/BAM/SAM/CRAM/VCF/BCF/BED/BigBed/GFF3/GTF/BigWig/BedGraph files");

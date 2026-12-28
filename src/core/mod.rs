@@ -1,3 +1,4 @@
+pub mod blat;
 pub mod color;
 pub mod cytoband;
 pub mod demo;
